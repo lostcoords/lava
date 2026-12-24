@@ -1,0 +1,441 @@
+/// Semantic analysis: scopes, symbols, references, and the early errors that need them.
+namespace lava
+
+// A declaration whose scope is still open.
+@derive(Copy)
+priv struct Declared {
+    name: NameId,
+    node: NodeId,
+    // The `variable` that its name had before.
+    previous: u32 = 0,
+    kind: Symbol.Kind,
+    // Of a function: neither async nor a generator, and in TypeScript that it has a body. Of an enum: `const`. Of a
+    // namespace: that it has values. Of a class: that it is only declared. Of a type parameter: that it is an `infer`.
+    is_special: bool = false,
+    // A function of a block that becomes a `var` too, unless that is an error.
+    is_hoisted: bool = false,
+    is_dropped: bool = false,
+}
+
+// A scope that is still open, and where what belongs to it starts in the lists of the binder.
+@derive(Copy)
+priv struct Frame {
+    // A node that starts before this one is outside.
+    start: u32,
+    scope: ScopeId,
+    kind: Scope.Kind,
+    // What a `Binding` declares here now.
+    declares: Symbol.Kind = .Var,
+    is_strict: bool,
+    // Whether the parameters, or that of a `catch`, are plain names.
+    is_simple: bool = true,
+    // https://tc39.es/ecma262/#sec-function-definitions-static-semantics-early-errors: `function f(a, a) { }`.
+    may_repeat_parameters: bool = false,
+    // The name of a function expression or a class.
+    own_name: Option<NodeId> = .None,
+    first_lexical: u32,
+    first_variable: u32,
+    // The symbols of the body that no parameter may have the name of.
+    first_inner: u32 = 0,
+    end_inner: u32 = 0,
+}
+
+priv struct Binder {
+    source: [u8],
+    names: Names,
+    scopes: Vec<Scope> = [],
+    symbols: Vec<Symbol>,
+    references: Vec<Reference>,
+    redeclarations: Vec<Redeclaration> = [],
+    links: Vec<u32>,
+    frame: Frame,
+    outer: Vec<Frame> = [],
+    // `let`, `const`, classes, parameters, imports, and the functions of blocks and modules.
+    lexicals: Vec<Declared> = [],
+    // `var` and the other functions. They pass through blocks.
+    variables: Vec<Declared> = [],
+    // In a module, those that export something.
+    exports: Vec<NodeId> = [],
+    may_call_eval: bool = false,
+    errors: Vec<Error> = [],
+    types: TypeBinder = TypeBinder {},
+}
+
+// The walk is built for each: code for types in it may not slow JavaScript down.
+priv trait Language {
+    fn has_types() -> bool
+}
+
+@derive(Copy)
+priv struct PlainCode {}
+
+@derive(Copy)
+priv struct TypedCode {}
+
+impl Language for PlainCode {
+    fn has_types() -> bool { false }
+}
+
+impl Language for TypedCode {
+    fn has_types() -> bool { true }
+}
+
+// What `links` holds before the scope of a function opens.
+priv const BRANCH_LINK: u32 = NO_LINK - 1
+priv const METHOD_LINK: u32 = NO_LINK - 2
+// What it holds for the name of a function or class, which is declared before its node is reached.
+priv const NAME_LINK: u32 = NO_LINK - 3
+// For the pattern of a `catch`: its body is read first and may declare too.
+priv const PARAMETER_LINK: u32 = NO_LINK - 4
+
+// The first two names of every program.
+priv const EVAL: NameId = NameId { raw: 0 }
+priv const ARGUMENTS: NameId = NameId { raw: 1 }
+
+/// Finds the scopes, symbols and references of `tree`. Fails with the first duplicate declaration, duplicate export or
+/// export of an undeclared name. In TypeScript, declarations that TypeScript merges are not duplicates.
+///
+/// `parameters` are the parameter names of a `Goal.FunctionBody`, without repeats. They become symbols of the program
+/// scope.
+pub fn analyze(tree: Tree, parameters: Option<[str]> = .None) -> Semantics fails { Error } {
+    let Analyzed { semantics, errors } = analyze_all(tree, parameters)
+    if errors.len() > 0 { fail errors[0] }
+    semantics
+}
+
+/// The result of `analyze_recovering`.
+pub struct Analyzed {
+    pub semantics: Semantics,
+    /// In source order. Empty if there are none.
+    pub errors: Vec<Error>,
+}
+
+/// Analyzes a tree from `parse_recovering`. Returns the scopes even if there are errors. An export of an undeclared
+/// name is not reported if the parser skipped code, as that code may declare it.
+pub fn analyze_recovering(tree: Tree, parameters: Option<[str]> = .None) -> Analyzed {
+    let found = analyze_all(tree, parameters)
+    // What was skipped may declare it.
+    if has_skipped(tree) { found.errors.retain({ error => error.kind != .UndeclaredExport }) }
+    found
+}
+
+priv fn analyze_all(tree: Tree, parameters: Option<[str]>) -> Analyzed {
+    let is_plain = tree.dialect == .JavaScript
+    let found = if is_plain { analyze_in<PlainCode>(tree, parameters) } else { analyze_in<TypedCode>(tree, parameters) }
+    // In `analyze_in` it costs 4%.
+    found.errors.sort_by_key { error => error.at }
+    found
+}
+
+priv fn analyze_in<L: Language>(tree: Tree, parameters: Option<[str]>) -> Analyzed {
+    let binder = open_binder(tree)
+    bind_nodes<L>(mut binder, tree)
+    while binder.outer.len() > 0 { close_scope<L>(mut binder, tree) }
+    let first_symbol = binder.symbols.len()
+    if parameters is .Some(names) {
+        for parameter in names {
+            let name = intern_other(mut binder.names, tree.source, std.bytes.of_str(parameter))
+            let _ = add_symbol(mut binder, name, .None, .Parameter)
+            if L.has_types() { binder.types.flags.push(VAR) }
+        }
+    }
+    close_frame<L>(mut binder, tree, first_symbol)
+    if L.has_types() { resolve_types(mut binder, tree) } else { resolve(mut binder) }
+    if binder.may_call_eval { mark_direct_evals(mut binder, tree) }
+    if L.has_types() { check_typed_exports(mut binder, tree) } else { check_exports(mut binder, tree) }
+    let Binder { names, scopes, symbols, references, redeclarations, links, types, errors, .. } = move binder
+    let TypeBinder { asked, .. } = move types
+    let semantics = Semantics { names, scopes, symbols, references, redeclarations, links, meanings: asked }
+    Analyzed { semantics, errors }
+}
+
+priv fn open_binder(tree: Tree) -> Binder {
+    assert HAS_RECORD_SIZES
+    let count = tree.nodes().len()
+    let root = node_id(count - 1)
+    let scope = Scope { node: root, parent: .None, kind: .Program, is_strict: tree.is_strict }
+    let binder = Binder {
+        source: tree.source,
+        names: names_with_room(count / 8),
+        scopes: Vec.with_capacity(count / 16 + 1),
+        symbols: Vec.with_capacity(count / 8),
+        references: Vec.with_capacity(count / 4),
+        links: Vec.filled(count, NO_LINK),
+        frame: Frame {
+            start: 0,
+            scope: std.arena.Ordinal.of(0),
+            kind: .Program,
+            is_strict: tree.is_strict,
+            first_lexical: 0,
+            first_variable: 0,
+        },
+    }
+    binder.scopes.push(scope)
+    binder.links[count - 1] = 0
+    let _ = intern_other(mut binder.names, tree.source, b"eval")
+    let _ = intern_other(mut binder.names, tree.source, b"arguments")
+    binder
+}
+
+// Children come before their parent in a tree, so from its end each scope is met before what it holds, and strict code
+// is known on the way. What a scope declares is only known at its other end, where its symbols are made.
+priv fn bind_nodes<L: Language>(mut binder: Binder, tree: Tree) {
+    let nodes = tree.nodes()
+    let index = nodes.len() - 1
+    while index > 0 {
+        index -= 1
+        let node = nodes[index]
+        // The `A extends B` of a conditional type starts before the scope that its `B` belongs to.
+        if L.has_types() && binder.links[index] == CONDITION_LINK {
+            binder.links[index] = NO_LINK
+            continue
+        }
+        while node.start < binder.frame.start { close_scope<L>(mut binder, tree) }
+        if L.has_types() && binder.links[index] == CONDITIONAL_LINK {
+            open_conditional(mut binder, tree, index)
+        }
+        match node.data {
+            .Reference { has_escape, .. } => {
+                if L.has_types() { note_asked(mut binder, index, Meanings.VALUE) }
+                add_reference(mut binder, index, node, has_escape)
+            },
+            .Binding { has_escape } => if binder.links[index] == NO_LINK {
+                declare(mut binder, index, node, has_escape, binder.frame.declares)
+            },
+            .Variables { kind, .. } => binder.frame.declares = match kind {
+                .Var => .Var,
+                .Let => .Let,
+                .Const | .Using | .AwaitUsing => .Const,
+            },
+            .Signature { .. } => binder.frame.declares = .Parameter,
+            .Import { .. } => binder.frame.declares = .Import,
+            .FunctionDeclaration { name, signature, body } => {
+                if binder.links[index] == BRANCH_LINK { open_scope(mut binder, index, node.start, .Block) }
+                if name is .Some(id) {
+                    if L.has_types() {
+                        declare_typed(mut binder, tree, id, .Function, true)
+                    } else {
+                        declare_function(mut binder, tree, id, signature)
+                    }
+                }
+                open_function(mut binder, tree, index, tree.node(signature).start, .Function, signature, body)
+            },
+            .FunctionExpression { name, signature, body } => {
+                open_function(mut binder, tree, index, node.start, .Function, signature, body)
+                own_name(mut binder, name)
+            },
+            .Arrow { signature, body } => open_function(mut binder, tree, index, node.start, .Arrow, signature, body),
+            .FunctionBody { .. } => if !binder.frame.is_simple {
+                open_scope(mut binder, index, node.start, .FunctionBody)
+            },
+            .ObjectMethod { function, .. } | .Method { function, .. } => binder.links[function.index()] = METHOD_LINK,
+            .ClassDeclaration { name, .. } => {
+                if name is .Some(id) {
+                    if L.has_types() {
+                        declare_typed(mut binder, tree, id, .Class, is_ambient(binder, tree, id))
+                    } else {
+                        declare_name(mut binder, tree, id, .Class)
+                    }
+                }
+                open_class(mut binder, index, node.start, name)
+            },
+            .ClassExpression { name, .. } => open_class(mut binder, index, node.start, name),
+            .Field { value: .Some(value), .. } => open_scope(mut binder, index, tree.node(value).start, .Field),
+            .StaticBlock { .. } => open_scope(mut binder, index, node.start, .StaticBlock),
+            .Block { has_lexical_declaration: true, .. }
+            | .For { has_lexical_declaration: true, .. } => open_scope(mut binder, index, node.start, .Block),
+            .ForIn { target, .. } | .ForOf { target, .. } | .ForAwait { target, .. } => if is_lexical(tree, target) {
+                open_scope(mut binder, index, node.start, .Block)
+            },
+            // The value is outside.
+            .Switch { cases, has_lexical_declaration: true, .. } => open_scope(
+                mut binder,
+                index,
+                tree.node(tree.list(cases)[0]).start,
+                .Block,
+            ),
+            .Catch { parameter, .. } => {
+                open_scope(mut binder, index, node.start, .Catch)
+                if parameter is .Some(id) { open_parameter(mut binder, tree, id) }
+            },
+            .ArrayPattern { .. } | .ObjectPattern { .. } => if binder.links[index] == PARAMETER_LINK {
+                binder.frame.declares = .CatchParameter
+                binder.links[index] = NO_LINK
+            },
+            .If { consequent, alternate, .. } => {
+                note_branch(mut binder, tree, consequent)
+                if alternate is .Some(id) { note_branch(mut binder, tree, id) }
+            },
+            .ExportDeclaration { .. } | .ExportDefault { .. } | .ExportNames { .. } | .ExportAll { .. } => {
+                if L.has_types() { mark_exported(mut binder, tree, node) }
+                // What a namespace exports is not of the file.
+                if !L.has_types() || binder.frame.scope.index() == 0 { binder.exports.push(node_id(index)) }
+            },
+            _ => if L.has_types() { bind_type(mut binder, tree, index, node) },
+        }
+    }
+}
+
+// https://tc39.es/ecma262/#sec-functiondeclarations-in-ifstatement-statement-clauses: as if it had a block.
+@inline
+priv fn note_branch(mut binder: Binder, tree: Tree, id: NodeId) {
+    if tree.node(id).data is .FunctionDeclaration { .. } { binder.links[id.index()] = BRANCH_LINK }
+}
+
+// Not expanded, this and `declare` cost 2.7 cycles per token.
+@inline(always)
+priv fn name_of_node(mut binder: Binder, node: Node, has_escape: bool) -> NameId {
+    if has_escape { return escaped_name(mut binder, node.start) }
+    intern(mut binder.names, binder.source, node.start, node.end - node.start)
+}
+
+@cold
+priv fn escaped_name(mut binder: Binder, start: u32) -> NameId {
+    // The parser read this word, so it can not fail.
+    let text = plain_word(binder.source, start.to_u64()) catch { Error { .. } => std.bytes.Bytes.new() }
+    intern_other(mut binder.names, binder.source, text)
+}
+
+@inline(always)
+priv fn add_reference(mut binder: Binder, index: u64, node: Node, has_escape: bool) {
+    let name = name_of_node(mut binder, node, has_escape)
+    let at = binder.references.len().to_u32()
+    binder.references.push(Reference { node: node_id(index), scope: binder.frame.scope, name })
+    binder.links[index] = at
+    if name == EVAL && may_be_called(binder.source, node.end) { binder.may_call_eval = true }
+}
+
+// Most programs that name `eval` do not call it, and need no pass over all calls.
+@cold
+priv fn may_be_called(source: [u8], end: u32) -> bool {
+    !(byte_at(source, end.to_u64()) is ',' | ';' | '.' | '=' | ']' | '}' | ':')
+}
+
+// https://tc39.es/ecma262/#sec-function-calls-runtime-semantics-evaluation: also `(eval)(a)`, but not `eval?.(a)`.
+priv fn mark_direct_evals(mut binder: Binder, tree: Tree) {
+    for node in tree.nodes() {
+        let .Call { callee, is_optional: false, .. } = node.data else { continue }
+        let id = without_parentheses(tree, callee)
+        if !(tree.node(id).data is .Reference { .. }) { continue }
+        let reference = binder.references[binder.links[id.index()].to_u64()]
+        if reference.name != EVAL { continue }
+        let scope: Option<ScopeId> = .Some(reference.scope)
+        while scope is .Some(open) {
+            let at = open.index()
+            // Then those around it are marked too.
+            if binder.scopes[at].has_direct_eval { break }
+            binder.scopes[at].has_direct_eval = true
+            scope = binder.scopes[at].parent
+        }
+    }
+}
+
+@inline(always)
+priv fn declare(mut binder: Binder, index: u64, node: Node, has_escape: bool, kind: Symbol.Kind) {
+    let name = name_of_node(mut binder, node, has_escape)
+    let declared = Declared { name, node: node_id(index), kind }
+    if kind == .Var { push_variable(mut binder, declared) } else { binder.lexicals.push(declared) }
+}
+
+priv fn push_variable(mut binder: Binder, declared: Declared) {
+    let name = declared.name.raw.to_u64()
+    let previous = binder.names.all[name].variable
+    binder.variables.push(Declared { previous, ..declared })
+    binder.names.all[name].variable = binder.variables.len().to_u32()
+}
+
+// The name of a function or a class, at the node of the function or class.
+@inline(never)
+priv fn declare_name(mut binder: Binder, tree: Tree, id: NodeId, kind: Symbol.Kind) {
+    let node = tree.node(id)
+    let has_escape = node.data is .Binding { has_escape: true }
+    let index = id.index()
+    declare(mut binder, index, node, has_escape, kind)
+    binder.links[index] = NAME_LINK
+}
+
+priv fn open_parameter(mut binder: Binder, tree: Tree, parameter: NodeId) {
+    let id = if tree.node(parameter).data is .Typed { target, .. } { target } else { parameter }
+    if tree.node(id).data is .Binding { .. } { return declare_name(mut binder, tree, id, .CatchParameter) }
+    binder.frame.is_simple = false
+    binder.links[id.index()] = PARAMETER_LINK
+}
+
+// https://tc39.es/ecma262/#sec-static-semantics-toplevellexicallydeclarednames: at the top of a function it is a `var`.
+priv fn declare_function(mut binder: Binder, tree: Tree, id: NodeId, signature: NodeId) {
+    declare_name(mut binder, tree, id, .Function)
+    let last = binder.lexicals.len() - 1
+    if takes_variables(binder.frame.kind) && !is_module(binder, tree) {
+        let declared = binder.lexicals[last]
+        binder.lexicals.truncate(last)
+        push_variable(mut binder, declared)
+    } else {
+        binder.lexicals[last].is_special = tree.node(signature).data is .Signature { kind: .Normal, .. }
+    }
+}
+
+priv fn is_module(binder: Binder, tree: Tree) -> bool {
+    binder.frame.kind == .Program && data_of(tree, binder.scopes[0].node) is .Program { goal: .Module, .. }
+}
+
+@inline
+priv fn takes_variables(kind: Scope.Kind) -> bool {
+    !(kind is .Block | .Catch | .Class)
+}
+
+priv fn own_name(mut binder: Binder, name: Option<NodeId>) {
+    binder.frame.own_name = name
+    if name is .Some(id) { binder.links[id.index()] = NAME_LINK }
+}
+
+priv fn open_class(mut binder: Binder, index: u64, start: u32, name: Option<NodeId>) {
+    open_scope(mut binder, index, start, .Class)
+    binder.frame.is_strict = true
+    let scope = binder.frame.scope.index()
+    binder.scopes[scope].is_strict = true
+    own_name(mut binder, name)
+}
+
+priv fn open_function(
+    mut binder: Binder,
+    tree: Tree,
+    index: u64,
+    start: u32,
+    kind: Scope.Kind,
+    signature: NodeId,
+    body: NodeId,
+) {
+    let is_method = binder.links[index] == METHOD_LINK
+    open_scope(mut binder, index, start, kind)
+    if tree.node(body).data is .FunctionBody { is_strict: true, .. } {
+        binder.frame.is_strict = true
+        let scope = binder.frame.scope.index()
+        binder.scopes[scope].is_strict = true
+    }
+    let is_simple = is_simple(tree, signature)
+    binder.frame.is_simple = is_simple
+    binder.frame.may_repeat_parameters = is_simple && !binder.frame.is_strict && !is_method && kind != .Arrow
+}
+
+priv fn open_scope(mut binder: Binder, index: u64, start: u32, kind: Scope.Kind) {
+    let outer = binder.frame
+    let id = binder.scopes.len()
+    let is_strict = outer.is_strict
+    let first_reference = binder.references.len().to_u32()
+    let parent: Option<ScopeId> = .Some(outer.scope)
+    binder.scopes.push(Scope { node: node_id(index), parent, kind, is_strict, first_reference })
+    binder.links[index] = id.to_u32()
+    binder.outer.push(outer)
+    binder.frame = Frame {
+        start,
+        scope: std.arena.Ordinal.of(id),
+        kind,
+        is_strict,
+        first_lexical: binder.lexicals.len().to_u32(),
+        first_variable: binder.variables.len().to_u32(),
+    }
+}
+
+priv fn report(mut binder: Binder, kind: Error.Kind, at: u32) {
+    binder.errors.push(Error { at, kind })
+}

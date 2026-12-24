@@ -1,0 +1,26 @@
+namespace lava
+
+test "an empty list takes no room" {
+    let tree = tree_with_capacity([], 0, 0)
+    let one = push_run(mut tree, [])
+    let node = push_node(mut tree, 0, 1, .This)
+    let two = push_run(mut tree, [node])
+    assert push_run(mut tree, []) == one
+    assert tree.list(one).len() == 0
+    assert tree.list(two)[0] == node
+}
+
+test "a tree that lost its source and got it back is the same" {
+    let source = std.bytes.of_str("import.meta /* a */\u{2028}; export default 'b\\x63'")
+    let tree = parse(source, Options { goal: .Module })?
+    let (count, comments) = (tree.nodes().len(), tree.comments.len())
+    // U+2028 ends the line of the comment.
+    assert tree.comments[0].is_trailing
+    let again = Tree.from_parts(tree.into_parts(), source)
+    assert again.nodes().len() == count && again.comments.len() == comments
+    assert again.import_expressions.len() == 1
+    assert again.has_module_syntax && again.is_strict
+    assert again.dialect == .JavaScript
+    let texts = [std.text.from_utf8_lossy(again.text(node_id(i)) ?? b"") for i in 0..count]
+    assert texts.contains("bc")
+}

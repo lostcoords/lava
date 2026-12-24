@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lava playground</title>
+<meta name="description" content="Paste some JavaScript or TypeScript and see what the parser sees.">
+<meta name="theme-color" content="#110e0d">
+<link rel="canonical" href="https://lava.lostcoords.com/playground/">
+<meta property="og:title" content="lava playground">
+<meta property="og:description" content="Paste some JavaScript or TypeScript and see what the parser sees.">
+<meta property="og:image" content="https://lava.lostcoords.com/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/icon.png" sizes="96x96">
+<link rel="apple-touch-icon" href="/touch.png">
+<link rel="preload" href="/fonts/martian.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/site.css">
+<script type="module" src="/playground/playground.js"></script>
+</head>
+<body>
+<nav class="in wide"><a class="logo" href="/"><svg viewBox="0 0 48 48" fill="#ff4b2e" aria-hidden="true"><path d="M0 48V30c5 0 7-3 9-9s4-9 8-9 6 4 7 10 3 8 6 8 4-3 5-6 3-5 6-5 5 3 7 6v23z"/><circle cx="29" cy="7" r="5"/></svg>lava</a><div><a href="https://github.com/lostcoords/lava">GitHub</a></div></nav>
+<main class="in wide">
+<div class="row"><h2>Paste some code.</h2><button id="react">try react.js</button></div>
+<div class="play">
+<div class="editor"><pre id="code" aria-hidden="true"></pre><textarea id="source" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Your code">import { useState } from 'react';
+
+export function Counter({ start = 0 }: { start?: number }) {
+  const [count, setCount] = useState(start);
+  return (
+    &lt;button onClick={() => setCount(count => count + 1)}>
+      {count === 10 ? &lt;b>done&lt;/b> : `clicked ${count} times`}
+    &lt;/button>
+  );
+}</textarea></div>
+<div class="path"><p id="meaning"></p><p id="title"></p><ol id="path"></ol></div>
+</div>
+<canvas id="shape" role="img" aria-label="How many things each token is inside of"></canvas>
+<div class="row stat"><span id="time" role="status"></span><span style="color: var(--dim)">Your code stays in your browser.</span></div>
+</main>
+<footer class="in wide" style="margin-top: 80px"><span>Made by <a href="https://lostcoords.com">LOSTCOORDS</a></span><a href="https://github.com/lostcoords/lava">GitHub</a></footer>
+</body>
+</html>

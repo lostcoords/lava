@@ -1,0 +1,72 @@
+namespace lava
+
+/// The reasons why a RegExp pattern is rejected. An example between slashes needs the flag that it shows.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Pattern.Fault {
+    /// Two groups with the same name that can both match, as in `(?<a>b)(?<a>c)`.
+    DuplicateGroupName,
+    /// An escape that `u` or `v` does not allow, as in `/\-/u`.
+    InvalidEscape,
+    /// An unknown group syntax, as in `(?a)`.
+    InvalidGroup,
+    /// A malformed group name, as in `(?<1>a)`.
+    InvalidGroupName,
+    /// Group flags that are unknown or repeated, as in `(?ii:a)`.
+    InvalidModifiers,
+    /// An unknown Unicode property, as in `/\p{A}/u`.
+    InvalidProperty,
+    /// A class range from or to a set of characters, as in `/[\d-a]/u`.
+    InvalidRange,
+    /// Mixed operations in a class, or one without an operand, as in `/[a&&b--c]/v`.
+    InvalidSetOperation,
+    /// A backslash at the end, as in `\`.
+    LoneBackslash,
+    /// A bracket without its other half, as in `/]/u`.
+    LoneBracket,
+    /// A negated class that contains strings, as in `/[^\q{ab}]/v`.
+    NegatedStrings,
+    /// A quantifier without an atom before it, as in `*`.
+    NothingToRepeat,
+    /// A class range that ends before it starts, as in `[b-a]`.
+    RangeOutOfOrder,
+    /// A quantifier with a maximum below its minimum, as in `a{2,1}`.
+    RepeatOutOfOrder,
+    /// A character that needs a backslash in a class with `v`, as in `/[(]/v`.
+    UnescapedInSet,
+    /// A reference to a group number that does not exist, as in `/\1/u`.
+    UnknownGroup,
+    /// A reference to a group name that does not exist, as in `(?<a>b)\k<c>`.
+    UnknownGroupName,
+    /// A `)` without a `(`, as in `a)`.
+    UnmatchedParenthesis,
+    /// A class without its `]`, as in `[a`.
+    UnterminatedClass,
+    /// A group without its `)`, as in `(a`.
+    UnterminatedGroup,
+}
+
+priv fn pattern_message(fault: Pattern.Fault) -> str {
+    match fault {
+        .DuplicateGroupName => "Two groups of this pattern have the same name",
+        .InvalidEscape => "Invalid escape in a pattern",
+        .InvalidGroup => "Invalid group in a pattern",
+        .InvalidGroupName => "Invalid name of a group in a pattern",
+        .InvalidModifiers => "The flags of a group are `i`, `m` and `s`, each once",
+        .InvalidProperty => "There is no such Unicode property",
+        .InvalidRange => "A range in a pattern needs a character on both sides",
+        .InvalidSetOperation => "A class has one kind of operation, and an operand on both sides of it",
+        .LoneBackslash => "A pattern can not end with a backslash",
+        .LoneBracket => "This bracket has no other half in the pattern",
+        .NegatedStrings => "A negated class can not hold strings",
+        .NothingToRepeat => "There is nothing to repeat before this in the pattern",
+        .RangeOutOfOrder => "This range ends before it starts",
+        .RepeatOutOfOrder => "This repeats at most less than at least",
+        .UnescapedInSet => "This character needs a backslash in a class with the flag `v`",
+        .UnknownGroup => "The pattern has no group of this number",
+        .UnknownGroupName => "The pattern has no group of this name",
+        .UnmatchedParenthesis => "This `)` has no `(` in the pattern",
+        .UnterminatedClass => "This class has no `]`",
+        .UnterminatedGroup => "This group has no `)`",
+    }
+}

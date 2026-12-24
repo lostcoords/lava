@@ -1,0 +1,569 @@
+namespace lava
+
+// The token that ends an expression where another one could go on: `in` after the target of `for (a in b)`, and `:` in
+// the middle of `a ? b : c`, where it could start a return type. Brackets of any kind take it away.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum Stop { Nothing, In, Colon }
+
+// Where the parser is: before the first operand, or past it, with the operand in `parser.operand`.
+priv trait Entry {
+    fn is_resumed() -> bool
+}
+
+@derive(Copy)
+priv struct Fresh {}
+
+@derive(Copy)
+priv struct Resumed {}
+
+impl Entry for Fresh {
+    fn is_resumed() -> bool { false }
+}
+
+impl Entry for Resumed {
+    fn is_resumed() -> bool { true }
+}
+
+@derive(Copy)
+priv struct Operand {
+    start: u32,
+    node: NodeId,
+    // Nothing that binds tighter may follow, as in `a++.b`.
+    limit: Power = .Member,
+}
+
+// A third of the time goes here. Blood expands a function that is in a recursion only when a hash of the names puts it
+// in the same part of the program, so all that is often used is in the text of this one.
+priv fn parse_expression<E: Entry>(mut parser: Parser, least: Power, stop: Stop = .Nothing) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let left = parser.operand.node
+    let most: Power = .Member
+    if E.is_resumed() {
+        start = parser.operand.start
+        most = parser.operand.limit
+    } else {
+        descend(mut parser)?
+        let kind = parser.token.kind
+        if kind == .Identifier && !parser.token.needs_decoding {
+            left = push_node(mut parser.tree, start, parser.token.end, .Reference {
+                has_escape: false,
+                is_eval_or_arguments: false,
+                access: .Read,
+            })
+            left = advance_members(mut parser, start, left)?
+        } else if kind is .NumberLiteral | .StringLiteral && !parser.token.is_restricted {
+            let has_escape = parser.token.needs_decoding
+            left = leaf(mut parser, if kind == .NumberLiteral { number_data(parser) } else { .String { has_escape } })?
+        } else if kind == .This {
+            left = push_node(mut parser.tree, start, parser.token.end, .This)
+            left = advance_members(mut parser, start, left)?
+        } else if kind is .Null | .True | .False {
+            let data: Node.Data = if kind == .Null { .Null } else if kind == .True { .True } else { .False }
+            left = leaf(mut parser, data)?
+        } else {
+            match kind {
+                .Async | .Yield | .PrivateName | .Less => {
+                    let expression = parse_word_expression(mut parser, least, stop)?
+                    ascend(mut parser)
+                    return expression
+                },
+                .LeftParen if parser.is_typescript && least <= .Assignment => {
+                    let expression = parse_cover(mut parser, .None, least, stop)?
+                    ascend(mut parser)
+                    return expression
+                },
+                .Bang | .Minus | .Plus | .Tilde | .Typeof | .Void | .Delete => {
+                    advance(mut parser)?
+                    let argument = parse_expression<Fresh>(mut parser, .Unary)?
+                    check_power(parser, start)?
+                    if kind == .Delete { check_delete(mut parser, argument)? }
+                    left = finish(mut parser, start, .Unary { argument, operator: kind })
+                    // The operand of `-a++` ended at the `++`, so nothing tighter may follow the whole either.
+                    most = .Exponent
+                },
+                .PlusPlus | .MinusMinus => {
+                    advance(mut parser)?
+                    let argument = parse_expression<Fresh>(mut parser, .Unary)?
+                    check_sloppy_target(mut parser, argument, .ReadWrite)?
+                    left = finish(mut parser, start, .Update { argument, operator: kind, is_prefix: true })
+                    most = .Exponent
+                },
+                .Await if parser.context.has_await => {
+                    advance(mut parser)?
+                    let argument = parse_expression<Fresh>(mut parser, .Unary)?
+                    left = end_await(mut parser, start, argument)?
+                    most = .Exponent
+                },
+                _ => left = parse_primary(mut parser)?,
+            }
+        }
+    }
+    // `a.b(c)[d]` first, on its own: with all operators in one loop the parser took 0.9 cycles per token more.
+    while most == .Member {
+        match parser.token.kind {
+            .LeftParen => {
+                let arguments = parse_arguments(mut parser)?
+                left = finish(mut parser, start, .Call { callee: left, arguments, is_optional: false })
+            },
+            .LeftBracket => left = parse_index(mut parser, start, left, false)?,
+            // After a call, a line break or the end of a block: `advance_members` reads the others.
+            .Dot => left = parse_dot(mut parser, start, left)?,
+            _ => break,
+        }
+    }
+    // Not in the loop, where three more kinds cost JavaScript 0.5 cycles per token.
+    if parser.is_typescript && most == .Member && parser.token.kind is .Bang | .Less | .ShiftLeft {
+        left = parse_typed_postfix(mut parser, .Taken, start, left)?
+    }
+    loop {
+        let kind = parser.token.kind
+        let operator = OPERATORS[kind.index()]
+        if operator.power < least || operator.power > most { break }
+        match operator.infix {
+            .Dot => left = parse_dot(mut parser, start, left)?,
+            .Call => left = parse_call(mut parser, start, left, false)?,
+            .Index => left = parse_index(mut parser, start, left, false)?,
+            .Binary => {
+                if kind == .In && stop == .In { break }
+                advance(mut parser)?
+                let right = parse_expression<Fresh>(mut parser, operator.right, stop)?
+                left = finish(mut parser, start, .Binary { left, right, operator: kind })
+                most = .Exponent
+            },
+            .Logical => {
+                advance(mut parser)?
+                let right = parse_expression<Fresh>(mut parser, operator.right, stop)?
+                if mixes_coalesce(parser.tree, kind, left) || mixes_coalesce(parser.tree, kind, right) {
+                    refuse(mut parser, start, .MixedCoalesce)?
+                }
+                left = finish(mut parser, start, .Logical { left, right, operator: kind })
+                most = .Exponent
+            },
+            // What ended the last operand may not go on with the whole: `a = () => { } || b`, `a || b++.c`.
+            .Assignment => {
+                match kind {
+                    .Assign => to_target(mut parser, left)?,
+                    .AndAndAssign | .OrOrAssign | .CoalesceAssign => check_target(mut parser, left, .ReadWrite)?,
+                    _ => check_sloppy_target(mut parser, left, .ReadWrite)?,
+                }
+                advance(mut parser)?
+                let value = parse_expression<Fresh>(mut parser, .Assignment, stop)?
+                left = finish(mut parser, start, .Assignment { target: left, value, operator: kind })
+                most = .Sequence
+            },
+            .Conditional => {
+                advance(mut parser)?
+                most = .Sequence
+                if ends_mark(parser.token.kind) {
+                    left = parse_marked(mut parser, start, left)?
+                    continue
+                }
+                let consequent = parse_expression<Fresh>(mut parser, .Assignment, .Colon)?
+                expect(mut parser, .Colon)?
+                let alternate = parse_expression<Fresh>(mut parser, .Assignment, stop)?
+                left = finish(mut parser, start, .Conditional { condition: left, consequent, alternate })
+            },
+            .Sequence => {
+                left = parse_sequence(mut parser, start, left, stop)?
+                break
+            },
+            .Tag => {
+                left = parse_tagged(mut parser, start, left)?
+                if parser.is_typescript { left = parse_typed_postfix(mut parser, .Taken, start, left)? }
+            },
+            .Chain => {
+                left = parse_chain(mut parser, start, left)?
+                if parser.is_typescript { left = parse_typed_postfix(mut parser, .Taken, start, left)? }
+            },
+            .Cast => {
+                if !parser.is_typescript || parser.token.after_line_break { break }
+                left = parse_cast(mut parser, start, left)?
+                most = .Exponent
+            },
+            .Update => {
+                if parser.token.after_line_break { break }
+                check_sloppy_target(mut parser, left, .ReadWrite)?
+                advance(mut parser)?
+                left = finish(mut parser, start, .Update { argument: left, operator: kind, is_prefix: false })
+                most = .Exponent
+            },
+            .Arrow => {
+                left = parse_arrow_of(mut parser, start, left, stop)?
+                most = .Sequence
+            },
+            .Greater => {
+                parser.token = rescan_greater(mut parser.lexer, parser.token)
+                if parser.token.kind != .Greater { continue }
+                if least > .Relational { break }
+                advance(mut parser)?
+                let right = parse_expression<Fresh>(mut parser, .Shift, stop)?
+                left = finish(mut parser, start, .Binary { left, right, operator: .Greater })
+                most = .Exponent
+            },
+            .None => break,
+        }
+    }
+    if !E.is_resumed() { ascend(mut parser) }
+    left
+}
+
+// The rest of an expression after its first operand, which starts at `start`.
+priv fn parse_operators(
+    mut parser: Parser,
+    least: Power,
+    stop: Stop,
+    start: u32,
+    first: NodeId,
+) -> NodeId fails { Error } {
+    parser.operand = Operand { start, node: first }
+    parse_expression<Resumed>(mut parser, least, stop)?
+}
+
+priv fn parse_call(mut parser: Parser, start: u32, callee: NodeId, is_optional: bool) -> NodeId fails { Error } {
+    let arguments = parse_arguments(mut parser)?
+    finish(mut parser, start, .Call { callee, arguments, is_optional })
+}
+
+// Only a comma may follow an arrow or a `yield`.
+priv fn end_low_expression(
+    mut parser: Parser,
+    least: Power,
+    stop: Stop,
+    start: u32,
+    first: NodeId,
+) -> NodeId fails { Error } {
+    let has_more = least == .Sequence && parser.token.kind == .Comma
+    if has_more { parse_sequence(mut parser, start, first, stop)? } else { first }
+}
+
+// An expression whose first word needs to know what may follow: `async`, `yield` or `#a in b`.
+@inline(never)
+priv fn parse_word_expression(mut parser: Parser, least: Power, stop: Stop) -> NodeId fails { Error } {
+    let word = parser.token
+    if word.kind == .Async {
+        advance(mut parser)?
+        return parse_after_async(mut parser, word, least, stop)?
+    }
+    if word.kind == .Less { return parse_angle_expression(mut parser, least, stop)? }
+    if word.kind == .PrivateName {
+        if least > .Relational { fail unexpected(parser) }
+        let name = parse_private_in(mut parser)?
+        return parse_operators(mut parser, least, stop, word.start, name)?
+    }
+    if !parser.context.has_yield {
+        let name = parse_name(mut parser, .Reference)?
+        return parse_operators(mut parser, least, stop, word.start, name)?
+    }
+    if least > .Assignment { fail unexpected(parser) }
+    let value = parse_yield(mut parser, stop)?
+    end_low_expression(mut parser, least, stop, word.start, value)?
+}
+
+// https://tc39.es/ecma262/#prod-YieldExpression
+priv fn parse_yield(mut parser: Parser, stop: Stop) -> NodeId fails { Error } {
+    let start = parser.token.start
+    parser.last_suspension = .Some(start)
+    advance(mut parser)?
+    if parser.token.after_line_break || ends_yield(parser.token.kind) {
+        return finish(mut parser, start, .Yield { argument: .None, is_delegate: false })
+    }
+    let is_delegate = eat(mut parser, .Star)?
+    let argument = parse_expression<Fresh>(mut parser, .Assignment, if stop == .Colon { .Nothing } else { stop })?
+    finish(mut parser, start, .Yield { argument: .Some(argument), is_delegate })
+}
+
+@inline
+priv fn ends_yield(kind: Token.Kind) -> bool {
+    kind is .RightParen | .RightBracket | .RightBrace | .Comma | .Semicolon | .Colon | .In | .Of | .End
+}
+
+priv fn end_await(mut parser: Parser, start: u32, argument: NodeId) -> NodeId fails { Error } {
+    parser.last_suspension = .Some(start)
+    note_await(mut parser)
+    check_power(parser, start)?
+    finish(mut parser, start, .Await { argument })
+}
+
+// https://tc39.es/ecma262/#prod-ExponentiationExpression: `-a ** b` needs parentheses.
+@inline
+priv fn check_power(parser: Parser, start: u32) fails { Error } {
+    if parser.token.kind == .StarStar { fail Error { at: start, kind: .UnaryBeforePower } }
+}
+
+// https://tc39.es/ecma262/#sec-delete-operator-static-semantics-early-errors
+priv fn check_delete(mut parser: Parser, argument: NodeId) fails { Error } {
+    let node = parser.tree.node(without_parentheses(parser.tree, argument)).clone()
+    match node.data {
+        .Reference { .. } => need_sloppy(mut parser, node.start)?,
+        .Chain { expression } => check_delete(mut parser, expression)?,
+        .Member { property, .. } => {
+            let name = parser.tree.node(property).clone()
+            if name.data is .PrivateName { .. } { refuse(mut parser, name.start, .DeletedPrivateName)? }
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_primary(mut parser: Parser) -> NodeId fails { Error } {
+    match parser.token.kind {
+        .NumberLiteral => parse_number(mut parser)?,
+        .StringLiteral => parse_string(mut parser)?,
+        .BigIntLiteral => leaf(mut parser, .BigInt)?,
+        .This => leaf(mut parser, .This)?,
+        .Null => leaf(mut parser, .Null)?,
+        .True => leaf(mut parser, .True)?,
+        .False => leaf(mut parser, .False)?,
+        .LeftParen => parse_parenthesized(mut parser)?,
+        .LeftBrace => parse_object(mut parser)?,
+        .Function => parse_function(mut parser, .Expression)?,
+        .Class => parse_class(mut parser, .Expression)?,
+        .At => parse_decorated_class(mut parser, .Expression)?,
+        .TemplateLiteral | .TemplateHead => parse_template(mut parser, .Plain)?,
+        .Super => parse_super(mut parser)?,
+        .Import => parse_import_expression(mut parser)?,
+        .LeftBracket => parse_array(mut parser)?,
+        .New => parse_new(mut parser)?,
+        // Only after `new` and `extends`: elsewhere an arrow may follow.
+        .Async => parse_async_primary(mut parser)?,
+        .Slash | .SlashAssign => parse_regexp(mut parser)?,
+        k if is_identifier(k) => parse_name(mut parser, .Reference)?,
+        _ => missing(mut parser)?,
+    }
+}
+
+priv fn parse_async_primary(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    advance(mut parser)?
+    let is_function = parser.token.kind == .Function && !parser.token.after_line_break
+    if is_function { return parse_function_from(mut parser, word.start, true, .Expression)? }
+    add_name(mut parser, word, .Reference)?
+}
+
+priv fn parse_regexp(mut parser: Parser) -> NodeId fails { Error } {
+    let token = parser.token
+    parser.token = parser.lexer.rescan_regexp(token)?
+    let flags_start = parser.token.end
+    while parser.source[flags_start.to_u64() - 1] != '/' { flags_start -= 1 }
+    let mode = check_flags(parser.source, flags_start, parser.token.end)?
+    parser.patterns.depth = parser.depth
+    // Only checked: who needs the tree calls `Pattern.parse`.
+    read_pattern(mut parser.patterns, token.start.to_u64() + 1, flags_start.to_u64() - 1, mode) catch {
+        Error { at, kind } => refuse(mut parser, at, kind)?
+    }
+    leaf(mut parser, .RegExp { flags_start })?
+}
+
+// https://tc39.es/ecma262/#sec-isvalidregularexpressionliteral
+priv fn check_flags(source: [u8], start: u32, end: u32) -> Pattern.Mode fails { Error } {
+    let seen: u32 = 0
+    let mode: Pattern.Mode = .Plain
+    for at in start..end {
+        let flag = source[at.to_u64()]
+        if !(flag is 'd' | 'g' | 'i' | 'm' | 's' | 'u' | 'v' | 'y') { fail Error { at, kind: .InvalidFlag } }
+        // `u` and `v` count as one flag.
+        if flag == 'u' { mode = .Unicode }
+        if flag == 'v' { mode = .Sets }
+        let bit = 1u32 << (if flag == 'v' { 'u' } else { flag } - 'a').to_u32()
+        if seen & bit != 0 { fail Error { at, kind: .InvalidFlag } }
+        seen |= bit
+    }
+    // An escape can not be a flag, and it is not a part of the token.
+    if byte_at(source, end.to_u64()) == '\\' { fail Error { at: end, kind: .InvalidFlag } }
+    mode
+}
+
+priv fn parse_array(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    advance(mut parser)?
+    while parser.token.kind != .RightBracket {
+        let is_hole = parser.token.kind == .Comma
+        let item = if is_hole { finish(mut parser, parser.last_end, .Hole) } else { parse_item(mut parser)? }
+        parser.pending.push(item)
+        if parser.token.kind != .RightBracket { expect(mut parser, .Comma)? }
+    }
+    advance(mut parser)?
+    let elements = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .Array { elements })
+}
+
+// An element of an array or an argument of a call.
+priv fn parse_item(mut parser: Parser) -> NodeId fails { Error } {
+    if parser.token.kind != .Ellipsis { return parse_expression<Fresh>(mut parser, .Assignment)? }
+    let start = parser.token.start
+    advance(mut parser)?
+    let argument = parse_expression<Fresh>(mut parser, .Assignment)?
+    finish(mut parser, start, .Spread { argument })
+}
+
+priv fn parse_arguments(mut parser: Parser) -> ListId fails { Error } {
+    let from = parser.pending.len()
+    parse_items(mut parser)?
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+@inline
+priv fn parse_items(mut parser: Parser) fails { Error } {
+    advance(mut parser)?
+    while parser.token.kind != .RightParen {
+        let is_spread = parser.token.kind == .Ellipsis
+        let item = if is_spread { parse_item(mut parser)? } else { parse_expression<Fresh>(mut parser, .Assignment)? }
+        parser.pending.push(item)
+        if parser.token.kind == .Comma {
+            advance(mut parser)?
+        } else if parser.token.kind != .RightParen {
+            fail expected(parser, .Comma)
+        }
+    }
+    advance(mut parser)?
+}
+
+priv fn parse_new(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    if parser.token.kind == .Dot { return parse_new_target(mut parser, start)? }
+    let from = parser.token.start
+    descend(mut parser)?
+    let callee = parse_primary(mut parser)?
+    ascend(mut parser)
+    // https://tc39.es/ecma262/#prod-NewExpression: `import(a)` is a call, `import.meta` is not.
+    if parser.tree.node(callee).data is .ImportCall { .. } { fail Error { at: from, kind: .NewImport } }
+    loop {
+        match parser.token.kind {
+            .Dot => callee = parse_dot(mut parser, from, callee)?,
+            .LeftBracket => callee = parse_index(mut parser, from, callee, false)?,
+            .TemplateLiteral | .TemplateHead => callee = parse_tagged(mut parser, from, callee)?,
+            .Bang | .Less | .ShiftLeft if parser.is_typescript => {
+                let typed = parse_typed_postfix(mut parser, .Left, from, callee)?
+                if typed == callee { break }
+                callee = typed
+            },
+            .QuestionDot => fail unexpected(parser),
+            _ => break,
+        }
+    }
+    let has_arguments = parser.token.kind == .LeftParen
+    let arguments = if has_arguments { parse_arguments(mut parser)? } else { push_run(mut parser.tree, []) }
+    finish(mut parser, start, .New { callee, arguments })
+}
+
+@inline(always)
+priv fn parse_dot(mut parser: Parser, start: u32, object: NodeId) -> NodeId fails { Error } {
+    next_into(mut parser.lexer, mut parser.token, .Names)?
+    parse_member_name(mut parser, start, object, false)?
+}
+
+@inline(always)
+priv fn parse_member_name(mut parser: Parser, start: u32, object: NodeId, is_optional: bool) -> NodeId fails { Error } {
+    let is_private = parser.token.kind == .PrivateName
+    let has_escape = parser.token.needs_decoding
+    if !is_private && (!is_name(parser.token.kind) || (parser.recovers && ends_operand_place(parser))) {
+        let property = missing(mut parser)?
+        return finish(mut parser, start, .Member { object, property, is_optional })
+    }
+    if is_private {
+        if parser.tree.node(object).data is .Super { fail unexpected(parser) }
+        use_private(mut parser)?
+    }
+    let property = leaf(mut parser, if is_private { .PrivateName { has_escape } } else { .Name { has_escape } })?
+    finish(mut parser, start, .Member { object, property, is_optional })
+}
+
+priv fn parse_index(mut parser: Parser, start: u32, object: NodeId, is_optional: bool) -> NodeId fails { Error } {
+    advance(mut parser)?
+    let index = parse_expression<Fresh>(mut parser, .Sequence)?
+    expect(mut parser, .RightBracket)?
+    finish(mut parser, start, .Index { object, index, is_optional })
+}
+
+// https://tc39.es/ecma262/#prod-OptionalExpression
+priv fn parse_chain(mut parser: Parser, start: u32, object: NodeId) -> NodeId fails { Error } {
+    let expression = object
+    loop {
+        let is_optional = eat(mut parser, .QuestionDot)?
+        match parser.token.kind {
+            .LeftParen => expression = parse_call(mut parser, start, expression, is_optional)?,
+            .LeftBracket => expression = parse_index(mut parser, start, expression, is_optional)?,
+            .Dot if !is_optional => expression = parse_dot(mut parser, start, expression)?,
+            .Bang if parser.is_typescript && !is_optional && !parser.token.after_line_break => {
+                if parse_chain_marks(mut parser, start, expression)? is .Some(marked) { return marked }
+                expression = last_node(parser.tree)
+            },
+            .Less | .ShiftLeft if parser.is_typescript => {
+                let typed = guess_call_types(mut parser, start, expression)
+                if typed is .Some(callee) {
+                    expression = parse_call(mut parser, start, callee, is_optional)?
+                } else {
+                    if is_optional { fail unexpected(parser) }
+                    return finish(mut parser, start, .Chain { expression })
+                }
+            },
+            _ => {
+                if !is_optional { return finish(mut parser, start, .Chain { expression }) }
+                expression = parse_member_name(mut parser, start, expression, true)?
+            },
+        }
+    }
+}
+
+// https://tc39.es/ecma262/#prod-ShortCircuitExpression
+@inline(always)
+priv fn mixes_coalesce(tree: Tree, operator: Token.Kind, side: NodeId) -> bool {
+    if tree.node(side).data is .Logical { operator: inner, .. } {
+        (operator == .Coalesce) != (inner == .Coalesce)
+    } else {
+        false
+    }
+}
+
+// https://tc39.es/ecma262/#sec-static-semantics-assignmenttargettype
+priv fn check_target(mut parser: Parser, target: NodeId, access: Access) fails { Error } {
+    let node = parser.tree.node(target).clone()
+    match node.data {
+        .Reference { .. } => set_access(mut parser, target, access)?,
+        .Member { .. } | .Index { .. } => (),
+        .NonNull { expression } => check_target(mut parser, expression, access)?,
+        .Parenthesized { expression } => check_target(mut parser, without_casts(parser.tree, expression), access)?,
+        _ => fail Error { at: node.start, kind: .InvalidTarget },
+    }
+}
+
+// Sloppy code may assign to a call, which fails when it runs.
+priv fn check_sloppy_target(mut parser: Parser, target: NodeId, access: Access) fails { Error } {
+    let inner = without_parentheses(parser.tree, target)
+    let node = parser.tree.node(inner).clone()
+    if node.data is .Call { .. } { return need_sloppy(mut parser, node.start)? }
+    check_target(mut parser, inner, access)?
+}
+
+// `(a as T) = b` is right, and `a as T = b` is not.
+priv fn without_casts(tree: Tree, id: NodeId) -> NodeId {
+    let inner = id
+    loop {
+        match tree.node(inner).data {
+            .As { expression, .. }
+            | .Satisfies { expression, .. }
+            | .TypeAssertion { expression, .. } => inner = expression,
+            _ => return inner,
+        }
+    }
+}
+
+priv fn without_parentheses(tree: Tree, id: NodeId) -> NodeId {
+    let inner = id
+    while tree.node(inner).data is .Parenthesized { expression } { inner = without_casts(tree, expression) }
+    inner
+}
+
+priv fn parse_sequence(mut parser: Parser, start: u32, first: NodeId, stop: Stop) -> NodeId fails { Error } {
+    let from = parser.pending.len()
+    parser.pending.push(first)
+    while eat(mut parser, .Comma)? {
+        let next = parse_expression<Fresh>(mut parser, .Assignment, stop)?
+        parser.pending.push(next)
+    }
+    let expressions = close_list(mut parser.tree, mut parser.pending, from)
+    // A missing first operand is before `start`.
+    finish(mut parser, std.num.min(start, parser.tree.node(first).start), .Sequence { expressions })
+}

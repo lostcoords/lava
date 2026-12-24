@@ -1,0 +1,139 @@
+namespace lava.capi_dump
+
+// The bytes of each text, or `none` for a wrong escape in a template.
+priv fn push_texts(tree: lava.Tree, mut lines: Vec<str>) {
+    for i in 0..tree.nodes().len() {
+        let text = tree.text(std.arena.Ordinal.of(i))
+        if text is .None && !(tree.nodes()[i].data is .TemplateElement { .. }) { continue }
+        let hex = if text is .Some(bytes) { lava.trees.hex(bytes) } else { "none" }
+        lines.push("text $i $hex")
+    }
+}
+
+priv fn bits_of(set: lava.Meanings) -> u64 {
+    let bits: u64 = 0
+    if set.meets(lava.Meanings.VALUE) { bits += 1 }
+    if set.meets(lava.Meanings.TYPE) { bits += 2 }
+    if set.meets(lava.Meanings.NAMESPACE) { bits += 4 }
+    bits
+}
+
+// Larger trees are not asked about each node.
+priv const SMALL: u64 = 100_000
+
+priv fn push_record(tree: lava.Tree, mut lines: Vec<str>) {
+    let record = tree.module_record()
+    for one in record.requests {
+        lines.push("request ${one.statement} ${one.specifier} ${one.phase} ${one.is_type}")
+    }
+    for one in record.imports {
+        lines.push("import ${one.statement} ${one.specifier} ${shown_import(one.name)} ${one.local} ${one.is_type}")
+    }
+    for one in record.exports {
+        let name = match one.name {
+            .Default => "default 4294967295",
+            .Star => "star 4294967295",
+            .Name { id } => "name $id",
+        }
+        let from = match one.from {
+            .Local { name } => "local $name",
+            .Module { specifier, name } => "module $specifier ${shown_import(name)}",
+        }
+        lines.push("export ${one.statement} $name $from ${one.is_type}")
+    }
+}
+
+priv fn shown_import(name: lava.ImportName) -> str {
+    match name {
+        .Default => "default 4294967295",
+        .Namespace => "namespace 4294967295",
+        .Source => "source 4294967295",
+        .Name { id } => "name $id",
+    }
+}
+
+priv fn push_details(tree: lava.Tree, mut lines: Vec<str>) {
+    for i in 0..tree.nodes().len() {
+        let id: lava.NodeId = std.arena.Ordinal.of(i)
+        let children: Vec<lava.NodeId> = []
+        tree.children_into(id, mut children)
+        if children.len() > 0 {
+            lines.push("children $i ${std.text.join(["$one" for one in children], " ")}")
+        }
+        if tree.big_int(id) is .Some(value) { lines.push("big_int $i ${value.to_str()}") }
+    }
+}
+
+priv fn push_links(tree: lava.Tree, found: lava.Semantics, mut lines: Vec<str>) {
+    for i in 0..tree.nodes().len() {
+        let id: lava.NodeId = std.arena.Ordinal.of(i)
+        let links = "${found.scope_of(tree, id)} ${found.symbol_of(tree, id)} ${found.reference_of(tree, id)}"
+        if links != "Option.None Option.None Option.None" { lines.push("link $i $links") }
+    }
+    for i in 0..found.symbols().len() {
+        let name = found.name_of(tree, std.arena.Ordinal.of(i))
+        lines.push("name $i ${lava.trees.hex(name)} ${found.symbol_named(tree, found.symbols()[i].scope, name)}")
+    }
+}
+
+// Prints a tree for `compare.mjs`: `Show` of each node, and the records of scopes. With a fourth argument also the
+// children and texts, for `tests/npm/compare.mjs`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let options = lava.trees.options_of(args[0], args[1], args[2])
+    let source = std.sys.Fs.read(args[0])?
+    let lines: Vec<str> = []
+    let tree = lava.parse(source, options) catch {
+        error => {
+            let place = error.location(source)
+            std.sys.Stdio.write_out("error ${error.at} ${place.line}:${place.column} ${error.message(source)}\n")?
+            return 0
+        }
+    }
+    let with_children = args.len() > 3
+    for i in 0..tree.nodes().len() {
+        let node = tree.nodes()[i]
+        let line = "${node.start} ${node.end} ${node.data}"
+        if with_children {
+            let children: Vec<lava.NodeId> = []
+            tree.children_into(std.arena.Ordinal.of(i), mut children)
+            for child in children { line.push(" ${child.index()}") }
+        }
+        lines.push(line)
+    }
+    if with_children { push_texts(tree, mut lines) }
+    for one in tree.comments {
+        let kinds = "${one.kind.index()} ${one.content.index()}"
+        lines.push("comment ${one.start} ${one.end} ${one.attached_to} $kinds ${one.is_trailing}")
+    }
+    lines.push("facts ${tree.has_module_syntax} ${tree.is_strict}")
+    for id in tree.import_expressions { lines.push("import_expression $id") }
+    push_record(tree, mut lines)
+    let is_small = tree.nodes().len() < SMALL
+    if is_small { push_details(tree, mut lines) }
+    {
+        let found = lava.analyze(tree) catch {
+            error => {
+                lines.push("error ${error.at} ${error.message(source)}")
+                std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")?
+                return 0
+            }
+        }
+        for one in found.scopes() {
+            lines.push("scope ${one.node} ${one.parent} ${one.kind.index()} ${one.is_strict} ${one.has_direct_eval}")
+        }
+        for one in found.symbols() {
+            let what = "${one.kind.index()} ${bits_of(one.meanings)}"
+            lines.push("symbol ${one.declaration} ${one.scope} ${one.hoisted} $what ${one.first_reference}")
+        }
+        for i in 0..found.references().len() {
+            let one = found.references()[i]
+            let asked = bits_of(found.meanings_of(std.arena.Ordinal.of(i)))
+            lines.push("reference ${one.node} ${one.scope} ${one.symbol} ${one.next} $asked")
+        }
+        for one in found.redeclarations() { lines.push("redeclaration ${one.symbol} ${one.node}") }
+        if is_small { push_links(tree, found, mut lines) }
+    }
+    std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")?
+    0
+}

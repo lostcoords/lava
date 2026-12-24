@@ -1,0 +1,40 @@
+namespace lava.scopes_of_types
+
+// For each file of `tests/typescript.sh` and `tests/trees.sh` with types its path, then one line for each reference:
+// where it starts, and where each declaration of its symbol starts. Or the error.
+pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let blocks: Vec<str> = []
+    let cases = std.sys.Fs.read_text("target/typescript-cases/list.txt")?.lines()
+    let large = std.sys.Fs.read_text("target/trees/list.txt")?.lines()
+    for line in cases {
+        let parts = line.split(" ")
+        if parts[4] == "tree" { blocks.push(lines_of(parts[0], parts[2], parts[3])?) }
+    }
+    for line in large {
+        let parts = line.split(" ")
+        if parts[3] != "JavaScript" { blocks.push(lines_of(parts[0], parts[2], parts[3])?) }
+    }
+    std.sys.write_text("target/scopes/types.txt", std.text.join(blocks, "\u{c}"))?
+    0
+}
+
+priv fn lines_of(path: str, goal: str, dialect: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.read(path)?
+    let lines: Vec<str> = [path.clone()]
+    let options = lava.trees.options_of(path, goal, dialect)
+    let (tree, found) = try {
+        let tree = lava.parse(source, options)?
+        let found = lava.analyze(tree)?
+        (move tree, move found)
+    } catch { lava.Error { at, kind } => return "$path\nerror $at $kind" }
+    let declared: Vec<str> = Vec.filled(found.symbols().len(), "")
+    for i in 0..found.symbols().len() {
+        if found.symbols()[i].declaration is .Some(id) { declared[i].push(" ${tree.node(id).start}") }
+    }
+    for one in found.redeclarations() { declared[one.symbol.index()].push(" ${tree.node(one.node).start}") }
+    for reference in found.references() {
+        let symbols = if reference.symbol is .Some(id) { declared[id.index()].clone() } else { "" }
+        lines.push("${tree.node(reference.node).start}$symbols")
+    }
+    std.text.join(lines, "\n")
+}

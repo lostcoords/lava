@@ -1,0 +1,204 @@
+namespace lava
+
+priv fn scope_error(source: str, options: Options, parameters: [str]) -> Option<Error> {
+    (try analyzed(source, options, parameters)).err()
+}
+
+priv fn wrong_scopes(right: [str], refused: [(str, u32, Error.Kind)], goal: Goal, parameters: [str]) -> str {
+    let wrong: Vec<str> = if right.len() == 0 || refused.len() == 0 { ["no sources"] } else { [] }
+    for source in right {
+        if scope_error(source, Options { goal }, parameters) is .Some(error) { wrong.push("$source: $error") }
+    }
+    for (source, at, kind) in refused {
+        let got = shown(scope_error(source, Options { goal }, parameters))
+        let want = shown(.Some(Error { at, kind }))
+        if got != want { wrong.push("$source: got $got, want $want") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+// https://tc39.es/ecma262/#sec-block-static-semantics-early-errors and the same rule of every other scope.
+test "a name is declared once, but for var and functions" {
+    let right: Vec<str> = [
+        "var a; var a",
+        "var a; function a() { }",
+        "function a() { } function a() { }",
+        "let a; { let a }",
+        "let a; function f() { var a }",
+        "{ function a() { } function a() { } }",
+        "{ var a } { let a }",
+        "function f(a, a) { }",
+        "function f(a) { var a }",
+        "function f(a) { function a() { } var a }",
+        "(function a() { let a })",
+        "(class a { b() { let a } })",
+        "try { } catch (a) { var a }",
+        "try { } catch (a) { for (var a of b) ; }",
+        "try { } catch (a) { { let a } }",
+        "try { } catch (a) { for (let a; ;) ; }",
+        "try { } catch (a) { { function a() { } } }",
+        "for (let a of b) { let a }",
+        "switch (a) { case b: var a }",
+        "let a; if (b) function a() { }",
+        "let a; { function a() { } }",
+        "function f(a = 1) { var a }",
+        "a: { let a }",
+        "class A { static { var a; var a } }",
+        "let a; class B { static { var a } }",
+        "switch (a) { case b: function c() { } case d: function c() { } }",
+        "function f() { let f }",
+        "let arguments",
+        "function f() { let arguments }",
+        "let a; (a) => a",
+        "try { } catch ([a]) { for (;;) { let a } }",
+    ]
+    let refused: Vec<(str, u32, Error.Kind)> = [
+        ("let a; let a", 11, .DuplicateName),
+        ("let a, a", 7, .DuplicateName),
+        ("let [a, { b: a }] = c", 13, .DuplicateName),
+        ("let a; var a", 11, .DuplicateName),
+        ("var a; let a", 11, .DuplicateName),
+        ("const a = 1; class a { }", 19, .DuplicateName),
+        ("let a; function a() { }", 16, .DuplicateName),
+        ("function a() { } let a", 21, .DuplicateName),
+        ("let a; { var a }", 13, .DuplicateName),
+        ("{ var a } let a", 14, .DuplicateName),
+        ("{ let a; { var a } }", 15, .DuplicateName),
+        ("{ let a; { var b; var a; var b } }", 22, .DuplicateName),
+        ("{ let a; { function a() { } } { var a } }", 36, .DuplicateName),
+        ("{ function a() { } var a }", 23, .DuplicateName),
+        ("{ function a() { } let a }", 23, .DuplicateName),
+        ("{ async function a() { } function a() { } }", 34, .DuplicateName),
+        ("{ function a() { } function* a() { } }", 29, .DuplicateName),
+        ("'use strict'; { function a() { } function a() { } }", 42, .DuplicateName),
+        ("switch (a) { case b: let c; case d: let c }", 40, .DuplicateName),
+        ("for (let a; ;) { var a }", 21, .DuplicateName),
+        ("for (let [a, a] of b) ;", 13, .DuplicateName),
+        ("for (let a of b) var a", 21, .DuplicateName),
+        (r"let a, \u0061", 7, .DuplicateName),
+        ("class A { static { let a; var a } }", 30, .DuplicateName),
+        ("let a; if (b) { var a }", 20, .DuplicateName),
+        ("{ let a; (() => { var a }); var a }", 32, .DuplicateName),
+        ("{ class a { } class a { } }", 20, .DuplicateName),
+        ("let a, b; let b; let a", 14, .DuplicateName),
+        ("function f() { let a, a } let b, b", 22, .DuplicateName),
+        ("let b, b; function f() { let a, a }", 7, .DuplicateName),
+        ("let someNameThatIsRatherLong, someNameThatIsRatherLong", 30, .DuplicateName),
+    ]
+    assert wrong_scopes(right, refused, .Script, []) == ""
+}
+
+// https://tc39.es/ecma262/#sec-function-definitions-static-semantics-early-errors
+// https://tc39.es/ecma262/#sec-try-statement-static-semantics-early-errors
+test "parameters do not repeat a name, nor does what the body declares" {
+    let right: Vec<str> = [
+        "function f(a, b, a, a) { }",
+        "(function (a, a) { })",
+        "function* f(a, a) { }",
+        "async function f(a, a) { }",
+        "function f(a, b = (a, b) => 1) { }",
+        "try { } catch ({ a, b }) { }",
+        "function f(a = 1) { function a() { } }",
+        "function f({ a }) { { let a } }",
+        "a => { { let a } }",
+    ]
+    let refused: Vec<(str, u32, Error.Kind)> = [
+        ("(a, a) => 1", 4, .DuplicateName),
+        ("function f(a, a) { 'use strict' }", 14, .DuplicateName),
+        ("'use strict'; function f(a, a) { }", 28, .DuplicateName),
+        ("function f(a, a = 1) { }", 14, .DuplicateName),
+        ("function f(a, [a]) { }", 15, .DuplicateName),
+        ("function f(a, ...a) { }", 17, .DuplicateName),
+        ("({ f(a, a) { } })", 8, .DuplicateName),
+        ("class A { f(a, a) { } }", 15, .DuplicateName),
+        ("({ async f(a, a) { } })", 14, .DuplicateName),
+        ("({ set f([a, a]) { } })", 13, .DuplicateName),
+        ("function f(a) { let a }", 20, .DuplicateName),
+        ("function f(a = 1) { let a }", 24, .DuplicateName),
+        ("function f(a = () => { let a }) { let a }", 38, .DuplicateName),
+        ("function f(b, [a]) { class a { } }", 27, .DuplicateName),
+        ("(a) => { const a = 1 }", 15, .DuplicateName),
+        ("async a => { let a }", 17, .DuplicateName),
+        ("({ f(a) { let a } })", 14, .DuplicateName),
+        ("try { } catch (a) { let a }", 24, .DuplicateName),
+        ("try { } catch ([a, a]) { }", 19, .DuplicateName),
+        ("try { } catch ([a]) { var a }", 26, .DuplicateName),
+        ("try { } catch ({ a }) { { var a } }", 30, .DuplicateName),
+        ("try { } catch (a) { function a() { } }", 29, .DuplicateName),
+        ("try { } catch ([a]) { let a }", 26, .DuplicateName),
+    ]
+    assert wrong_scopes(right, refused, .Script, []) == ""
+    let body: Vec<str> = ["var a", "function a() { } var a", "{ let a }", "let c", "() => { let a }"]
+    let refused_bodies: Vec<(str, u32, Error.Kind)> = [
+        ("let a", 4, .DuplicateName),
+        ("class b { }", 6, .DuplicateName),
+        ("{ var b } const b = 1", 16, .DuplicateName),
+    ]
+    assert wrong_scopes(body, refused_bodies, .FunctionBody, ["a", "b"]) == ""
+}
+
+// https://tc39.es/ecma262/#sec-module-semantics-static-semantics-early-errors
+test "a module declares and exports a name once, and exports only what it declares" {
+    let right: Vec<str> = [
+        "var a; var a",
+        "import a from 'b'; { let a }",
+        "export { a, a as b }; let a",
+        "export { a }; var a",
+        "export { a } from 'b'",
+        "export { a }; import { a } from 'b'",
+        "export * from 'a'; export * from 'b'",
+        "export default 1; export { a as b }; let a",
+        "export { a as default } from 'b'",
+        "export default function a() { } export { a }",
+        "export function a(b) { var c } export let b, c",
+        "export var a = function b() { var c }, b = class c { }; export { a as c }",
+        "export let { a, b: [c = (d) => d] } = e, d",
+        "export { a as 'b' }; let a, b; export { b as a }",
+        "import { a as b, c as a } from 'd'",
+        "export var a; var a",
+    ]
+    let refused: Vec<(str, u32, Error.Kind)> = [
+        ("function a() { } function a() { }", 26, .DuplicateName),
+        ("function a() { } var a", 21, .DuplicateName),
+        ("var a; function a() { }", 16, .DuplicateName),
+        ("import a from 'b'; let a", 23, .DuplicateName),
+        ("import a, { a } from 'b'", 12, .DuplicateName),
+        ("import a from 'b'; var a", 23, .DuplicateName),
+        ("{ function a() { } function a() { } }", 28, .DuplicateName),
+        ("export { a }", 9, .UndeclaredExport),
+        ("export { a as b }; { let a }", 9, .UndeclaredExport),
+        ("export { undefined }", 9, .UndeclaredExport),
+        ("let a; export { a, a }", 19, .DuplicateExport),
+        ("let a, b; export { a as c, b as c }", 32, .DuplicateExport),
+        ("export let a; export { a }", 23, .DuplicateExport),
+        ("export default 1; export default 2", 18, .DuplicateExport),
+        ("export default 1; export { a as default }; let a", 32, .DuplicateExport),
+        ("export default 1; export { a as 'default' }; let a", 32, .DuplicateExport),
+        ("export { a } from 'b'; export * as a from 'c'", 35, .DuplicateExport),
+        ("export { a as 'b' } from 'c'; export let b", 41, .DuplicateExport),
+        (r"export { a as '\x62' } from 'c'; export let b", 44, .DuplicateExport),
+        (r"export let b; export { a as \u0062 } from 'c'", 28, .DuplicateExport),
+        ("export let { a, b: [c] } = d; export { c } from 'e'", 39, .DuplicateExport),
+        ("export let a; export let a", 25, .DuplicateName),
+        ("export var a, a", 14, .DuplicateExport),
+        ("export function a() { } export { a }", 33, .DuplicateExport),
+        ("import a from 'b' with { c: 'd', 'c': 'e' }", 33, .DuplicateName),
+        (r"export * from 'b' with { c: 'd', \u0063: 'e' }", 33, .DuplicateName),
+    ]
+    assert wrong_scopes(right, refused, .Module, []) == ""
+}
+
+test "an error of a name says which one" {
+    let messages: Vec<(str, str)> = [
+        ("let a; let a", "`a` is already declared"),
+        ("export { b }", "`b` is exported but not declared"),
+        ("export let a; export { a }", "`a` is exported twice"),
+    ]
+    let wrong: Vec<str> = []
+    for (source, want) in messages {
+        let .Some(error) = scope_error(source, Options { goal: .Module }, []) else { fail std.NotFound {} }
+        let got = error.message(std.bytes.of_str(source))
+        if got != want { wrong.push("$source: got $got") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}

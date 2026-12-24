@@ -1,0 +1,637 @@
+namespace lava
+
+// What the binder has only for TypeScript.
+priv struct TypeBinder {
+    // What each reference asks for.
+    asked: Vec<Meanings> = [],
+    // What the declarations of each symbol are.
+    flags: Vec<u16> = [],
+    // The conditional types whose first branch is still to come.
+    conditionals: Vec<NodeId> = [],
+    // What `infer` declares: it passes through the scopes up to that of its conditional type.
+    infers: Vec<Declared> = [],
+    // For each open conditional type, how many of `infers` are from outside.
+    first_infers: Vec<u64> = [],
+    // Each body of a namespace or enum: its scope, and the name that it belongs to.
+    bodies: Vec<Body> = [],
+    // Where the first `declare` so far starts. What the walk still reaches from there on is inside one.
+    ambient_from: u32 = std.u32.MAX,
+}
+
+@derive(Copy)
+priv struct Body {
+    scope: ScopeId,
+    name: NodeId,
+    is_ambient: bool,
+}
+
+// Before `BRANCH_LINK` and the others of the binder: what a parent says of its child, which is reached later.
+priv const NAMESPACE_LINK: u32 = NO_LINK - 5
+priv const ALL_LINK: u32 = NO_LINK - 6
+priv const CONDITIONAL_LINK: u32 = NO_LINK - 7
+priv const INFER_LINK: u32 = NO_LINK - 8
+priv const CONDITION_LINK: u32 = NO_LINK - 9
+
+// The kinds of declarations, as `SymbolFlags` of TypeScript has them.
+priv const VAR: u16 = 1
+priv const LET: u16 = 2
+priv const FUNCTION: u16 = 4
+priv const CLASS: u16 = 8
+priv const ENUM: u16 = 16
+priv const CONST_ENUM: u16 = 32
+priv const VALUES: u16 = 64
+priv const NAMESPACE: u16 = 128
+priv const INTERFACE: u16 = 256
+priv const ALIAS: u16 = 512
+priv const TYPE_PARAMETER: u16 = 1024
+priv const IMPORT: u16 = 2048
+priv const MEMBER: u16 = 4096
+// A function with a body, of which there is one.
+priv const BODY: u16 = 8192
+// A class that is not only declared: no function has its name.
+priv const WHOLE_CLASS: u16 = 16384
+// By `infer`, which may name one twice.
+priv const INFERRED: u16 = 32768
+
+priv const ANY_VALUE: u16 = VAR | LET | FUNCTION | CLASS | ENUM | CONST_ENUM | VALUES | MEMBER
+priv const ANY_TYPE: u16 = CLASS | ENUM | CONST_ENUM | MEMBER | INTERFACE | ALIAS | TYPE_PARAMETER
+
+@inline(always)
+priv fn flags_of(declared: Declared) -> u16 {
+    match declared.kind {
+        .Var => VAR,
+        .Parameter | .CatchParameter => VAR,
+        .Let | .Const => LET,
+        .Function | .FunctionName => if declared.is_special { FUNCTION | BODY } else { FUNCTION },
+        .Class | .ClassName => if declared.is_special { CLASS } else { CLASS | WHOLE_CLASS },
+        .Import => IMPORT,
+        .Enum => if declared.is_special { CONST_ENUM } else { ENUM },
+        .EnumMember => MEMBER,
+        .Namespace => if declared.is_special { NAMESPACE | VALUES } else { NAMESPACE },
+        .Interface => INTERFACE,
+        .TypeAlias => ALIAS,
+        .TypeParameter => if declared.is_special { TYPE_PARAMETER | INFERRED } else { TYPE_PARAMETER },
+    }
+}
+
+// The flags that may not be there already: the `Excludes` of `SymbolFlags`.
+priv fn excluded_by(kind: Symbol.Kind, flags: u16) -> u16 {
+    match kind {
+        .Var => ANY_VALUE & ~VAR,
+        .Parameter | .CatchParameter | .Let | .Const => ANY_VALUE,
+        .Function | .FunctionName => (ANY_VALUE & ~(FUNCTION | VALUES | CLASS)) | (flags & BODY) | WHOLE_CLASS,
+        .Class | .ClassName => {
+            let function = if flags & WHOLE_CLASS == 0 { FUNCTION } else { 0 }
+            (ANY_VALUE | ANY_TYPE) & ~(VALUES | INTERFACE | function)
+        },
+        .Import => IMPORT,
+        .Enum => (ANY_VALUE | ANY_TYPE) & ~(if flags & CONST_ENUM != 0 { CONST_ENUM } else { ENUM | VALUES }),
+        .EnumMember => ANY_VALUE | ANY_TYPE,
+        .Namespace => if flags & VALUES != 0 { ANY_VALUE & ~(FUNCTION | CLASS | ENUM | VALUES) } else { 0 },
+        .Interface => ANY_TYPE & ~(INTERFACE | CLASS),
+        .TypeAlias => ANY_TYPE,
+        .TypeParameter => ANY_TYPE & ~(if flags & INFERRED != 0 { TYPE_PARAMETER } else { 0 }),
+    }
+}
+
+@inline(always)
+priv fn meanings_of(flags: u16) -> Meanings {
+    if flags & IMPORT != 0 { return Meanings.ALL }
+    let bits: u8 = 0
+    if flags & ANY_VALUE != 0 { bits |= Meanings.VALUE.bits }
+    if flags & ANY_TYPE != 0 { bits |= Meanings.TYPE.bits }
+    if flags & (NAMESPACE | ENUM | CONST_ENUM) != 0 { bits |= Meanings.NAMESPACE.bits }
+    Meanings { bits }
+}
+
+// The nodes that only TypeScript has.
+priv fn bind_type(mut binder: Binder, tree: Tree, index: u64, node: Node) {
+    match node.data {
+        .TypeName { has_escape } => {
+            note_asked(mut binder, index, Meanings.TYPE)
+            add_reference(mut binder, index, node, has_escape)
+        },
+        .QualifiedName { left, .. } => if tree.node(left).data is .TypeName { .. } {
+            binder.links[left.index()] = NAMESPACE_LINK
+        },
+        .Interface { name, head, .. } => {
+            declare_typed(mut binder, tree, name, .Interface, false)
+            if head is .Some(id) && tree.node(id).data is .InterfaceHead { parameters: .Some(_), .. } {
+                open_scope(mut binder, index, start_of(tree, id), .Interface)
+            }
+        },
+        .TypeAlias { name, parameters, .. } => {
+            declare_typed(mut binder, tree, name, .TypeAlias, false)
+            if parameters is .Some(id) { open_scope(mut binder, index, start_of(tree, id), .TypeAlias) }
+        },
+        .Enum { name, is_const, .. } => {
+            declare_typed(mut binder, tree, name, .Enum, is_const)
+            open_body(mut binder, tree, index, name, .Enum)
+        },
+        .EnumMember { name, .. } => declare_member(mut binder, tree, name),
+        .Namespace { name, body, .. } => bind_namespace(mut binder, tree, index, name, body),
+        .ImportEquals { local, target, .. } => {
+            declare_typed(mut binder, tree, local, .Import, false)
+            mark_target(mut binder, tree, target)
+        },
+        .ExportEquals { value } => mark_all(mut binder, tree, value),
+        .FunctionOverload { name, signature } => {
+            if name is .Some(id) { declare_typed(mut binder, tree, id, .Function, false) }
+            open_scope(mut binder, index, start_of(tree, signature), .Signature)
+        },
+        .FunctionType { signature, .. }
+        | .CallSignature { signature, .. }
+        | .MethodSignature { signature, .. } => open_scope(mut binder, index, start_of(tree, signature), .Signature),
+        .IndexSignature { parameter, .. } => {
+            open_scope(mut binder, index, start_of(tree, parameter), .Signature)
+            binder.frame.declares = .Parameter
+        },
+        .TypeParameter { name, .. } => if binder.links[index] == INFER_LINK {
+            binder.links[index] = NO_LINK
+        } else {
+            declare_typed(mut binder, tree, name, .TypeParameter, false)
+        },
+        .InferType { parameter } => bind_infer(mut binder, tree, parameter),
+        .Modified { modifiers, .. } => if modifiers.is_declare {
+            binder.types.ambient_from = std.num.min(binder.types.ambient_from, node.start)
+        },
+        .MappedType { .. } => open_scope(mut binder, index, node.start, .Mapped),
+        .MappedKey { name, .. } => declare_typed(mut binder, tree, name, .TypeParameter, false),
+        .ConditionalType { consequent, .. } => {
+            binder.types.conditionals.push(node_id(index))
+            binder.links[consequent.index()] = CONDITIONAL_LINK
+        },
+        _ => (),
+    }
+}
+
+// What a reference asks for: what its parent said, else `otherwise`.
+@inline
+priv fn note_asked(mut binder: Binder, index: u64, otherwise: Meanings) {
+    let link = binder.links[index]
+    let marked = if link == NAMESPACE_LINK { Meanings.NAMESPACE } else { Meanings.ALL }
+    binder.types.asked.push(if link == NAMESPACE_LINK || link == ALL_LINK { marked } else { otherwise })
+}
+
+// `declare_name` with what is special about the declaration: see `Declared.is_special`.
+priv fn declare_typed(mut binder: Binder, tree: Tree, id: NodeId, kind: Symbol.Kind, is_special: bool) {
+    declare_name(mut binder, tree, id, kind)
+    binder.lexicals[binder.lexicals.len() - 1].is_special = is_special
+}
+
+// `export { a }`, `export default a` and `export = a` export all that the name means.
+priv fn mark_exported(mut binder: Binder, tree: Tree, node: Node) {
+    match node.data {
+        .ExportNames { specifiers, .. } => for id in tree.list(specifiers) {
+            if tree.node(id).data is .ExportSpecifier { local, .. } { mark_all(mut binder, tree, local) }
+        },
+        .ExportDefault { value } => mark_all(mut binder, tree, value),
+        _ => (),
+    }
+}
+
+priv fn mark_all(mut binder: Binder, tree: Tree, id: NodeId) {
+    if tree.node(id).data is .Reference { .. } { binder.links[id.index()] = ALL_LINK }
+}
+
+// `import a = b` and `import a = b.c` look for a namespace.
+priv fn mark_target(mut binder: Binder, tree: Tree, target: NodeId) {
+    let id = target
+    while tree.node(id).data is .Member { object, .. } { id = object }
+    if tree.node(id).data is .Reference { .. } { binder.links[id.index()] = NAMESPACE_LINK }
+}
+
+priv fn is_ambient(binder: Binder, tree: Tree, id: NodeId) -> bool {
+    tree.dialect == .Declarations || start_of(tree, id) >= binder.types.ambient_from
+}
+
+priv fn open_body(mut binder: Binder, tree: Tree, index: u64, name: NodeId, kind: Scope.Kind) {
+    let is_ambient = is_ambient(binder, tree, name)
+    open_scope(mut binder, index, tree.node(name).end, kind)
+    binder.types.bodies.push(Body { scope: binder.frame.scope, name, is_ambient })
+}
+
+priv fn declare_member(mut binder: Binder, tree: Tree, name: NodeId) {
+    let key = if tree.node(name).data is .ComputedKey { expression } { expression } else { name }
+    let text = tree.text(if tree.node(key).data is .Template { parts } { tree.list(parts)[0] } else { key }) ?? b""
+    let id = intern_other(mut binder.names, binder.source, text)
+    binder.lexicals.push(Declared { name: id, node: name, kind: .EnumMember })
+}
+
+// `namespace A.B.C { }` declares `A` here, `B` in `A` and `C` in `B`. The scope of each name but the last has that name
+// as its node.
+priv fn bind_namespace(mut binder: Binder, tree: Tree, index: u64, name: NodeId, body: Option<NodeId>) {
+    let names: Vec<NodeId> = []
+    let id = name
+    while tree.node(id).data is .QualifiedName { left, right } {
+        names.push(right)
+        id = left
+    }
+    let is_named = tree.node(id).data is .Binding { .. }
+    let has_values = body is .Some(block) && holds_values(tree, block)
+    if is_named { declare_typed(mut binder, tree, id, .Namespace, has_values) }
+    let owner = id
+    while names.try_pop() is .Some(inner) {
+        open_body(mut binder, tree, owner.index(), owner, .Namespace)
+        let text = intern_other(mut binder.names, binder.source, tree.text(inner) ?? b"")
+        binder.lexicals.push(Declared { name: text, node: inner, kind: .Namespace, is_special: has_values })
+        owner = inner
+    }
+    if body is .Some(_) { open_body(mut binder, tree, index, owner, .Namespace) }
+}
+
+// `getModuleInstanceState` of TypeScript: a namespace with only types makes no value.
+priv fn holds_values(tree: Tree, block: NodeId) -> bool {
+    let open: Vec<NodeId> = [block]
+    while open.try_pop() is .Some(id) {
+        match tree.node(bare_item(tree, id)).data {
+            .ModuleBlock { body } => for item in tree.list(body) { open.push(item) },
+            // Only the names in an `export { a }` could tell.
+            .Interface { .. } | .TypeAlias { .. } | .Import { .. } | .ImportEquals { .. } | .ExportNames { .. } => (),
+            .ExportDeclaration { declaration } => {
+                let item = bare_item(tree, declaration)
+                // An alias that is exported is a value for those outside.
+                if tree.node(item).data is .ImportEquals { .. } { return true }
+                open.push(item)
+            },
+            .Namespace { body: .Some(inner), .. } => open.push(inner),
+            _ => return true,
+        }
+    }
+    false
+}
+
+priv fn bind_infer(mut binder: Binder, tree: Tree, parameter: NodeId) {
+    let .TypeParameter { name, .. } = tree.node(parameter).data else { return }
+    binder.links[parameter.index()] = INFER_LINK
+    declare_name(mut binder, tree, name, .TypeParameter)
+    if binder.types.first_infers.len() > 0 && binder.lexicals.try_pop() is .Some(declared) {
+        binder.types.infers.push(Declared { is_special: true, ..declared })
+    }
+}
+
+// At the first branch of a conditional type: what `infer` declares in the `extends` is for this branch.
+priv fn open_conditional(mut binder: Binder, tree: Tree, index: u64) {
+    binder.links[index] = NO_LINK
+    let .Some(id) = binder.types.conditionals.try_pop() else { return }
+    let .ConditionalType { condition, .. } = tree.node(id).data else { return }
+    let .TypeExtends { parent, .. } = tree.node(condition).data else { return }
+    open_scope(mut binder, id.index(), start_of(tree, parent), .Conditional)
+    binder.links[condition.index()] = CONDITION_LINK
+    binder.types.first_infers.push(binder.types.infers.len())
+}
+
+// As `close_declarations`: declarations of one name merge where TypeScript lets them.
+priv fn close_typed_declarations(mut binder: Binder, tree: Tree, first_symbol: u64) -> u64 {
+    let frame = binder.frame
+    if frame.kind == .Conditional { take_infers(mut binder) }
+    close_typed_lexicals(mut binder, tree, first_symbol)
+    let end_lexical = binder.symbols.len()
+    if takes_variables(frame.kind) { close_typed_variables(mut binder, tree, first_symbol) }
+    if frame.own_name is .Some(id) {
+        let node = tree.node(id)
+        let name = name_of_node(mut binder, node, node.data is .Binding { has_escape: true })
+        let kind: Symbol.Kind = if frame.kind == .Class { .ClassName } else { .FunctionName }
+        add_typed(mut binder, Declared { name, node: id, kind })
+    }
+    let scope = frame.scope.index()
+    binder.scopes[scope].first_symbol = first_symbol.to_u32()
+    binder.scopes[scope].symbol_count = (binder.symbols.len() - first_symbol).to_u32()
+    binder.scopes[scope].end_reference = binder.references.len().to_u32()
+    end_lexical
+}
+
+// What `infer` declared since its conditional type opened is of the scope that ends.
+priv fn take_infers(mut binder: Binder) {
+    let first = binder.types.first_infers.pop() ?? 0
+    for i in first..binder.types.infers.len() { binder.lexicals.push(binder.types.infers[i]) }
+    binder.types.infers.truncate(first)
+}
+
+// As `close_lexicals`, and declarations of one name merge where TypeScript lets them.
+priv fn close_typed_lexicals(mut binder: Binder, tree: Tree, first_symbol: u64) {
+    let frame = binder.frame
+    for i in frame.first_inner..frame.end_inner {
+        let name = binder.symbols[i.to_u64()].name
+        binder.names.all[name.raw.to_u64()].symbol = i + 1
+    }
+    let i = binder.lexicals.len()
+    while i > frame.first_lexical {
+        i -= 1
+        let declared = binder.lexicals[i]
+        let symbol = binder.names.all[declared.name.raw.to_u64()].symbol
+        if symbol <= first_symbol {
+            let flags = flags_of(declared)
+            let variable = binder.names.all[declared.name.raw.to_u64()].variable
+            if flags & ANY_VALUE != 0 && variable > frame.first_variable && !takes_variables(frame.kind) {
+                check_variables(mut binder, tree, declared, variable)
+            }
+            // A parameter and a type of the body may have one name.
+            let is_inner = symbol > frame.first_inner && symbol <= frame.end_inner
+            if is_inner && binder.symbols[(symbol - 1).to_u64()].meanings.meets(meanings_of(flags)) {
+                report_inner(mut binder, tree, (symbol - 1).to_u64())
+            }
+        }
+        add_or_merge(mut binder, tree, declared, first_symbol)
+    }
+    binder.lexicals.truncate(frame.first_lexical.to_u64())
+}
+
+priv fn close_typed_variables(mut binder: Binder, tree: Tree, first_symbol: u64) {
+    let first = binder.frame.first_variable
+    let i = binder.variables.len()
+    while i > first {
+        i -= 1
+        let declared = binder.variables[i]
+        binder.names.all[declared.name.raw.to_u64()].variable = declared.previous
+        add_or_merge(mut binder, tree, declared, first_symbol)
+    }
+    binder.variables.truncate(first.to_u64())
+}
+
+@inline(always)
+priv fn add_typed(mut binder: Binder, declared: Declared) {
+    let flags = flags_of(declared)
+    let _ = add_symbol(mut binder, declared.name, .Some(declared.node), declared.kind)
+    binder.types.flags.push(flags)
+    binder.symbols[binder.symbols.len() - 1].meanings = meanings_of(flags)
+}
+
+priv fn add_or_merge(mut binder: Binder, tree: Tree, declared: Declared, first_symbol: u64) {
+    let found = binder.names.all[declared.name.raw.to_u64()].symbol.to_u64()
+    if found <= first_symbol { return add_typed(mut binder, declared) }
+    let symbol = found - 1
+    let flags = flags_of(declared)
+    let old = binder.types.flags[symbol]
+    if excluded_by(declared.kind, flags) & old != 0 {
+        let other = if binder.symbols[symbol].declaration is .Some(id) { start_of(tree, id) } else { 0 }
+        report(mut binder, .DuplicateName, std.num.max(other, start_of(tree, declared.node)))
+    }
+    let all = old | flags
+    binder.types.flags[symbol] = all
+    binder.symbols[symbol].meanings = meanings_of(all)
+    binder.links[declared.node.index()] = symbol.to_u32()
+    // The declaration that gives the value decides, and of a function the last, which has the body.
+    let gives_value = flags & ANY_VALUE != 0 && (old & ANY_VALUE == 0 || (flags & BODY != 0 && old & CLASS == 0))
+    if gives_value && binder.symbols[symbol].declaration is .Some(before) {
+        note_redeclaration(mut binder, symbol, before)
+        binder.symbols[symbol].declaration = .Some(declared.node)
+        binder.symbols[symbol].kind = declared.kind
+    } else {
+        note_redeclaration(mut binder, symbol, declared.node)
+    }
+}
+
+// What a name means at one place, for each of its meanings.
+@derive(Copy)
+priv struct Current {
+    value: Option<SymbolId> = .None,
+    type: Option<SymbolId> = .None,
+    space: Option<SymbolId> = .None,
+}
+
+// As `resolve`, with a name for each meaning.
+priv fn resolve_types(mut binder: Binder, tree: Tree) {
+    let currents: Vec<Current> = Vec.filled(binder.names.all.len(), Current {})
+    let hidden: Vec<Current> = []
+    let open: Vec<u64> = []
+    let at: u64 = 0
+    for id in 0..binder.scopes.len() {
+        let scope = binder.scopes[id]
+        let first = scope.first_reference.to_u64()
+        while scope.parent is .Some(parent) && open[open.len() - 1] != parent.index() {
+            leave_typed(mut binder, mut open, mut hidden, mut currents, mut at)
+        }
+        give_meanings(mut binder, currents, at, first)
+        at = first
+        let i = scope.symbol_count.to_u64()
+        while i > 0 {
+            i -= 1
+            let index = scope.first_symbol.to_u64() + i
+            let symbol = binder.symbols[index]
+            let name = symbol.name.raw.to_u64()
+            hidden.push(currents[name])
+            let own: Option<SymbolId> = .Some(std.arena.Ordinal.of(index))
+            if symbol.meanings.meets(Meanings.VALUE) { currents[name].value = own }
+            if symbol.meanings.meets(Meanings.TYPE) { currents[name].type = own }
+            if symbol.meanings.meets(Meanings.NAMESPACE) { currents[name].space = own }
+        }
+        open.push(id)
+    }
+    while open.len() > 0 { leave_typed(mut binder, mut open, mut hidden, mut currents, mut at) }
+    share_bodies(mut binder, tree)
+    for i in 0..binder.references.len() {
+        let .Some(id) = binder.references[i].symbol else { continue }
+        binder.references[i].next = binder.symbols[id.index()].first_reference
+        binder.symbols[id.index()].first_reference = .Some(std.arena.Ordinal.of(i))
+    }
+}
+
+priv fn leave_typed(
+    mut binder: Binder,
+    mut open: Vec<u64>,
+    mut hidden: Vec<Current>,
+    mut currents: Vec<Current>,
+    mut at: u64,
+) {
+    let scope = binder.scopes[open[open.len() - 1]]
+    let end = scope.end_reference.to_u64()
+    give_meanings(mut binder, currents, at, end)
+    at = end
+    let count = scope.symbol_count.to_u64()
+    for i in 0..count {
+        let name = binder.symbols[scope.first_symbol.to_u64() + i].name.raw.to_u64()
+        currents[name] = hidden[hidden.len() - 1 - i]
+    }
+    hidden.truncate(hidden.len() - count)
+    open.truncate(open.len() - 1)
+}
+
+priv fn give_meanings(mut binder: Binder, currents: Vec<Current>, from: u64, to: u64) {
+    for i in from..to {
+        let current = currents[binder.references[i].name.raw.to_u64()]
+        let asked = binder.types.asked[i]
+        binder.references[i].symbol = if asked == Meanings.VALUE {
+            current.value
+        } else if asked == Meanings.TYPE {
+            current.type
+        } else if asked == Meanings.NAMESPACE {
+            current.space
+        } else {
+            nearest(binder, nearest(binder, current.value, current.type), current.space)
+        }
+    }
+}
+
+// Of two symbols that can be seen at one place, the one of the inner scope, which was opened later.
+priv fn nearest(binder: Binder, a: Option<SymbolId>, b: Option<SymbolId>) -> Option<SymbolId> {
+    let (.Some(first), .Some(second)) = (a, b) else { return if a is .Some(_) { a } else { b } }
+    let is_first = binder.symbols[first.index()].scope.index() >= binder.symbols[second.index()].scope.index()
+    if is_first { a } else { b }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Exported {
+    owner: SymbolId,
+    // A namespace does not see the members of an enum with its name.
+    is_enum: bool,
+    name: NameId,
+    // One of `EACH_MEANING`: a type and a value of one name may be in two bodies.
+    meaning: Meanings,
+}
+
+priv const EACH_MEANING: [Meanings; 3] = [Meanings.VALUE, Meanings.TYPE, Meanings.NAMESPACE]
+
+// The bodies of one namespace, or of one enum, see what each of them exports. Few files have one with two bodies, so
+// what the first pass found is put right after it.
+priv fn share_bodies(mut binder: Binder, tree: Tree) {
+    if binder.types.bodies.len() < 2 { return }
+    let owners: Vec<Option<SymbolId>> = Vec.filled(binder.scopes.len(), .None)
+    let known: Set<SymbolId> = Set.new()
+    let exported: Map<Exported, SymbolId> = Map.new()
+    let is_shared = false
+    // A body comes before those inside it. The last one of the source is the first here.
+    for body in binder.types.bodies {
+        let .Some(owner) = declared_by(binder, body.name) else { continue }
+        // Of a namespace in a namespace, the one that all bodies of the outer one know.
+        let around = binder.scopes[body.scope.index()].parent
+        if around is .Some(outer) && owners[outer.index()] is .Some(holder) {
+            let name = binder.symbols[owner.index()].name
+            let key = Exported { owner: holder, is_enum: false, name, meaning: Meanings.NAMESPACE }
+            owner = exported.get_cloned(key) ?? owner
+        }
+        owners[body.scope.index()] = .Some(owner)
+        if !known.insert(owner) { is_shared = true }
+        let is_enum = binder.scopes[body.scope.index()].kind == .Enum
+        for id in shared_symbols(binder, tree, body) {
+            let symbol = binder.symbols[id.index()]
+            for meaning in EACH_MEANING {
+                let key = Exported { owner, is_enum, name: symbol.name, meaning }
+                if symbol.meanings.meets(meaning) && !exported.contains(key) { exported.insert(key, id) }
+            }
+        }
+    }
+    if !is_shared { return }
+    for i in 0..binder.references.len() {
+        let reference = binder.references[i]
+        let asked = binder.types.asked[i]
+        let end: Option<ScopeId> = .None
+        if reference.symbol is .Some(id) { end = .Some(binder.symbols[id.index()].scope) }
+        let scope: Option<ScopeId> = .Some(reference.scope)
+        while scope is .Some(at) && scope != end {
+            if owners[at.index()] is .Some(owner) {
+                let is_enum = binder.scopes[at.index()].kind == .Enum
+                let found = find_exported(exported, owner, is_enum, reference.name, asked)
+                if found is .Some(_) {
+                    binder.references[i].symbol = found
+                    break
+                }
+            }
+            scope = binder.scopes[at.index()].parent
+        }
+    }
+}
+
+priv fn find_exported(
+    exported: Map<Exported,
+    SymbolId>,
+    owner: SymbolId,
+    is_enum: bool,
+    name: NameId,
+    asked: Meanings,
+) -> Option<SymbolId> {
+    for meaning in EACH_MEANING {
+        if !asked.meets(meaning) { continue }
+        let found = exported.get_cloned(Exported { owner, is_enum, name, meaning })
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+// In a declaration all of a body is exported, when nothing in it says `export`.
+priv fn shared_symbols(binder: Binder, tree: Tree, body: Body) -> Vec<SymbolId> {
+    let scope = binder.scopes[body.scope.index()]
+    let first = scope.first_symbol.to_u64()
+    let all: Vec<SymbolId> = [std.arena.Ordinal.of(i) for i in first..first + scope.symbol_count.to_u64()]
+    let .Namespace { body: .Some(block), .. } = tree.node(scope.node).data else { return all }
+    let .ModuleBlock { body: items } = tree.node(block).data else { return all }
+    let exported: Vec<SymbolId> = []
+    let says_export = false
+    for id in tree.list(items) {
+        let .ExportDeclaration { declaration } = tree.node(id).data else {
+            let is_export = tree.node(id).data is .ExportNames { .. } | .ExportDefault { .. } | .ExportEquals { .. }
+            says_export = says_export || is_export
+            continue
+        }
+        let item = bare_item(tree, declaration)
+        let (names, _) = declared_names(tree, item)
+        if tree.node(item).data is .ImportEquals { local, .. } { names.push(local) }
+        for name in names {
+            if declared_by(binder, name) is .Some(symbol) { exported.push(symbol) }
+        }
+    }
+    if says_export || !body.is_ambient { exported } else { all }
+}
+
+// The symbol of a name, when all scopes are closed. A module in quotes has none.
+priv fn declared_by(binder: Binder, name: NodeId) -> Option<SymbolId> {
+    let link = binder.links[name.index()]
+    if link == NO_LINK { .None } else { .Some(std.arena.Ordinal.of(link.to_u64())) }
+}
+
+// As `check_exports`. The declarations of one symbol may all be exported: overloads, or an interface and a variable.
+priv fn check_typed_exports(mut binder: Binder, tree: Tree) {
+    let exported: Map<NameId, Option<SymbolId>> = Map.new()
+    let i = binder.exports.len()
+    while i > 0 {
+        i -= 1
+        let id = binder.exports[i]
+        match data_of(tree, id) {
+            .ExportNames { specifiers, .. } => for specifier in tree.list(specifiers) {
+                let .ExportSpecifier { local, exported: name, .. } = data_of(tree, specifier) else { continue }
+                // In a `.d.ts` it may be of all files.
+                let is_local = tree.node(local).data is .Reference { .. } && tree.dialect != .Declarations
+                if is_local { check_local(mut binder, tree, local) }
+                note_exported_name(mut binder, tree, mut exported, name)
+            },
+            .ExportAll { name: .Some(name), .. } => note_exported_name(mut binder, tree, mut exported, name),
+            .ExportDefault { value } => {
+                // An overload or an interface may have the same name as the value.
+                let is_part = tree.node(bare_item(tree, value)).data is .FunctionOverload { .. } | .Interface { .. }
+                if is_part { continue }
+                let name = intern_other(mut binder.names, binder.source, b"default")
+                note_typed_export(mut binder, mut exported, name, .None, start_of(tree, id))
+            },
+            .ExportDeclaration { declaration } => {
+                let (names, is_type) = declared_names(tree, bare_item(tree, declaration))
+                // A type may have the name of a value that is exported in another way.
+                if is_type { continue }
+                for name in names {
+                    let .Some(symbol) = declared_by(binder, name) else { continue }
+                    let text = binder.symbols[symbol.index()].name
+                    note_typed_export(mut binder, mut exported, text, .Some(symbol), start_of(tree, name))
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn note_exported_name(mut binder: Binder, tree: Tree, mut exported: Map<NameId, Option<SymbolId>>, id: NodeId) {
+    let name = intern_other(mut binder.names, binder.source, tree.text(id) ?? b"")
+    note_typed_export(mut binder, mut exported, name, .None, start_of(tree, id))
+}
+
+priv fn note_typed_export(
+    mut binder: Binder,
+    mut exported: Map<NameId,
+    Option<SymbolId>>,
+    name: NameId,
+    symbol: Option<SymbolId>,
+    at: u32,
+) {
+    if exported.lookup(name) is .Some(known) && (known is .None || known != symbol) {
+        report(mut binder, .DuplicateExport, at)
+    }
+    exported.insert(name, symbol)
+}

@@ -1,0 +1,103 @@
+namespace lava
+
+// The items of the program with their texts, a `Skipped` as `<text>`, and then the places of the errors.
+priv fn recovered(source: str, dialect: Dialect = .JavaScript) -> str {
+    let found = parse_recovering(std.bytes.of_str(source), Options { dialect })
+    let .Program { body, .. } = found.tree.node(found.tree.root()).data else { return "no program" }
+    let items: Vec<str> = []
+    for id in found.tree.list(body) { items.push(shown_item(source, found.tree.node(id))) }
+    "${std.text.join(items, " | ")} ! ${std.text.join(["${error.at}" for error in found.errors], " ")}"
+}
+
+priv fn shown_item(source: str, node: Node) -> str {
+    let text = source[node.start.to_u64()..node.end.to_u64()]
+    if node.data is .Skipped { "<$text>" } else { "$text" }
+}
+
+priv fn skipped_texts(source: str, dialect: Dialect = .JavaScript) -> str {
+    let tree = parse_recovering(std.bytes.of_str(source), Options { dialect }).tree
+    let items: Vec<str> = []
+    for node in tree.nodes() {
+        if node.data is .Skipped { items.push(shown_item(source, node)) }
+    }
+    std.text.join(items, " ")
+}
+
+test "a wrong statement costs only itself" {
+    assert recovered("a b; c") == "<a b;> | c ! 2"
+    assert recovered("a b\nc") == "<a b> | c ! 2"
+    assert recovered("f(\nlet a = 1;\nb") == "<f(> | let a = 1; | b ! 7"
+    assert recovered("if (a {\n b();\n}\nc();\nd") == "<if (a {\n b();\n}> | c(); | d ! 6"
+    assert recovered("} a") == "<}> | a ! 0"
+    assert recovered("a b(function () { c; }); d") == "<a b(function () { c; });> | d ! 2"
+    assert recovered("let a = 'b\nc") == "<let a = 'b> | c ! 8"
+}
+
+test "a block goes on after a wrong part" {
+    assert skipped_texts("function f() { a b; c } d") == "<a b;>"
+    assert skipped_texts("class A { a b; c() {} }") == "<a b;>"
+    assert skipped_texts("switch (a) { case 1: b c; case 2: }") == "<b c;>"
+    assert skipped_texts("interface A { a b; c: d }", .TypeScript) == "<a b;>"
+    assert recovered("if (a) { b") == "if (a) { b ! 10"
+}
+
+test "what is missing has no text" {
+    assert recovered("let a = ; b") == "let a = ; | b ! 8"
+    assert recovered("f(a, , b)") == "f(a, , b) ! 5"
+    assert recovered("a.\nlet b") == "a. | let b ! 3"
+    assert recovered("type A = { b: }; c", .TypeScript) == "type A = { b: }; | c ! 14"
+    assert skipped_texts("f(a, , b); c. ;") == "<> <>"
+}
+
+test "an early error keeps its code" {
+    assert recovered("break; return a; b") == "break; | return a; | b ! 0 7"
+    assert recovered("switch (a) { default: default: }") == "switch (a) { default: default: } ! 22"
+    assert recovered("class A { constructor() {} b c; constructor() {} }")
+        == "class A { constructor() {} b c; constructor() {} } ! 29 32"
+}
+
+test "scopes come with the errors of names" {
+    let tree = parse_recovering(b"let a; b c; let a; export { d }", Options { goal: .Module }).tree
+    let found = analyze_recovering(tree)
+    assert found.semantics.symbols().len() == 1
+    // `b c` may have been the declaration of `d`.
+    assert std.text.join(["${error.at}" for error in found.errors], " ") == "16"
+    let whole = parse_recovering(b"let a; let a; export { d }", Options { goal: .Module }).tree
+    let errors = ["${error.at}" for error in analyze_recovering(whole).errors]
+    assert std.text.join(errors, " ") == "11 23"
+}
+
+test "one mistake gives one error" {
+    let wrong: Vec<str> = []
+    let sources: Vec<str> = [
+        // A comma, a parenthesis or a brace is missing.
+        "a = {\n b() {\n if (c) { d(); }\n return 1;\n }\n e: 1\n};\nlet f;",
+        "a(() => {\n let b = 1;\n c(b);\n}\nlet d = 2;",
+        "if (a {\n b();\n}\nc();",
+        "a = new B(;\nc",
+        "while (a {\n b();\n}\nc();",
+        "f(\nlet a = 1;",
+        "class A {\n a() {}\n\nclass B { }\ninterface C { }\nfunction f() { }\nlet z;",
+        "interface A {\n a: b\n\nclass B { }\nlet z;",
+        "class A {\n var\n let = 1\n b c\n type\n}",
+        "class A { #a b;\n c() { return this.#a } }",
+        "\"use strict\" a;\nlet b = 1;",
+        "function f() { \"a\" b; c } d",
+        "'abc\nlet a = 1;\nb",
+        "a<{b: c d}>(e)",
+        "(a: b c) => d; e",
+    ]
+    for source in sources {
+        let found = parse_recovering(std.bytes.of_str(source), Options { goal: .Module, dialect: .TypeScript })
+        if found.errors.len() != 1 { wrong.push("$source: ${[error.at for error in found.errors]}") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "after 1,000 errors only the rest is lost" {
+    let source = "let a;\n${std.text.repeat("b c;\n", 1200)}"
+    let found = parse_recovering(std.bytes.of_str(source))
+    let .Program { body, .. } = found.tree.node(found.tree.root()).data else { return assert false }
+    assert found.errors.len() == 1001
+    assert found.tree.list(body).len() == 1002
+}

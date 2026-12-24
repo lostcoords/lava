@@ -1,0 +1,249 @@
+namespace lava
+
+// At a `{` in a type.
+priv fn parse_brace_type(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let refuses = parser.refuses_conditional
+    parser.refuses_conditional = false
+    step(mut parser)?
+    let type = if starts_mapped_type(mut parser)? {
+        parse_mapped_type(mut parser, start)?
+    } else {
+        let members = parse_type_members(mut parser)?
+        finish(mut parser, start, .TypeLiteral { members })
+    }
+    parser.refuses_conditional = refuses
+    type
+}
+
+// After the `{`: `+readonly`, or `[a in` with or without `readonly`.
+priv fn starts_mapped_type(mut parser: Parser) -> bool fails { Error } {
+    if parser.token.kind is .Plus | .Minus { return true }
+    if !(parser.token.kind is .Readonly | .LeftBracket) { return false }
+    let before = checkpoint(parser)
+    if parser.token.kind == .Readonly { step(mut parser)? }
+    let is_mapped = parser.token.kind == .LeftBracket && {
+        step(mut parser)?
+        let has_name = is_identifier(parser.token.kind)
+        step(mut parser)?
+        has_name && parser.token.kind == .In
+    }
+    rewind(mut parser, before)
+    is_mapped
+}
+
+priv fn parse_mapped_type(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let readonly = parse_mapped_mark(mut parser, .Readonly)?
+    expect(mut parser, .LeftBracket)?
+    let word = parser.token
+    let name = leaf(mut parser, .Binding { has_escape: word.needs_decoding })?
+    expect(mut parser, .In)?
+    let constraint = parse_type(mut parser)?
+    let renamed: Option<NodeId> = .None
+    if eat(mut parser, .As)? { renamed = .Some(parse_type(mut parser)?) }
+    let key = finish(mut parser, word.start, .MappedKey { name, constraint, renamed })
+    expect(mut parser, .RightBracket)?
+    let optional = parse_mapped_mark(mut parser, .Question)?
+    let type: Option<NodeId> = .None
+    if eat(mut parser, .Colon)? { type = .Some(parse_type(mut parser)?) }
+    end_statement(mut parser)?
+    expect(mut parser, .RightBrace)?
+    finish(mut parser, start, .MappedType { key, type, readonly, optional })
+}
+
+priv fn parse_mapped_mark(mut parser: Parser, word: Token.Kind) -> MappedMark fails { Error } {
+    let mark: MappedMark = match parser.token.kind {
+        .Plus => .Plus,
+        .Minus => .Minus,
+        k if k == word => .Plain,
+        _ => return .None,
+    }
+    if mark != .Plain { step(mut parser)? }
+    expect(mut parser, word)?
+    mark
+}
+
+// After the `{`, to past the `}`.
+priv fn parse_type_members(mut parser: Parser) -> ListId fails { Error } {
+    let from = parser.pending.len()
+    if parser.recovers {
+        recover_items(mut parser, .TypeMembers)?
+    } else {
+        while parser.token.kind != .RightBrace {
+            let member = parse_type_member(mut parser)?
+            parser.pending.push(member)
+        }
+    }
+    // `recover_items` has said that it is missing.
+    if parser.token.kind == .RightBrace { step(mut parser)? }
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+@inline
+priv fn end_type_member(mut parser: Parser) fails { Error } {
+    if parser.token.kind is .Semicolon | .Comma {
+        advance(mut parser)?
+    } else if !may_end(parser) {
+        fail unexpected(parser)
+    }
+}
+
+// After `a:` or `a?:`.
+@inline(always)
+priv fn end_plain_property(
+    mut parser: Parser,
+    start: u32,
+    word: Token,
+    is_readonly: bool,
+    is_optional: bool,
+) -> NodeId fails { Error } {
+    let key = push_node(mut parser.tree, word.start, word.end, .Name { has_escape: false })
+    let type: Option<NodeId> = .Some(parse_type(mut parser)?)
+    end_type_member(mut parser)?
+    finish(mut parser, start, .PropertySignature { key, type, is_computed: false, is_optional, is_readonly })
+}
+
+priv fn parse_type_member(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let word = parser.token
+    if word.kind == .Identifier && !word.needs_decoding && advance_colon(mut parser)? {
+        return end_plain_property(mut parser, start, word, false, false)?
+    }
+    if word.kind == .Identifier && !word.needs_decoding && advance_optional_colon(mut parser)? {
+        return end_plain_property(mut parser, start, word, false, true)?
+    }
+    if word.kind == .Identifier { return end_property(mut parser, start, .None, .Method, false)? }
+    if word.kind is .LeftParen | .Less { return parse_call_signature(mut parser, start, false)? }
+    let is_readonly = false
+    if word.kind == .Readonly {
+        advance(mut parser)?
+        if !follows_modifier(parser) { return end_property(mut parser, start, .Some(word), .Method, false)? }
+        is_readonly = true
+        word = parser.token
+        if word.kind == .Identifier && !word.needs_decoding && advance_colon(mut parser)? {
+            return end_plain_property(mut parser, start, word, true, false)?
+        }
+    }
+    match word.kind {
+        .New if !is_readonly => {
+            step(mut parser)?
+            if parser.token.kind is .LeftParen | .Less {
+                return parse_call_signature(mut parser, start, true)?
+            }
+            end_property(mut parser, start, .Some(word), .Method, is_readonly)?
+        },
+        .Get | .Set => {
+            step(mut parser)?
+            let is_accessor = is_name(parser.token.kind)
+                || parser.token.kind is .LeftBracket | .StringLiteral | .NumberLiteral | .BigIntLiteral
+            if !is_accessor { return end_property(mut parser, start, .Some(word), .Method, is_readonly)? }
+            if is_readonly { fail Error { at: start, kind: .ModifierOutOfPlace } }
+            end_property(mut parser, start, .None, if word.kind == .Get { .Get } else { .Set }, false)?
+        },
+        .LeftBracket => {
+            if starts_index_signature(mut parser)? {
+                return parse_index_signature(mut parser, start, is_readonly, false)?
+            }
+            end_property(mut parser, start, .None, .Method, is_readonly)?
+        },
+        _ => end_property(mut parser, start, .None, .Method, is_readonly)?,
+    }
+}
+
+// What a modifier must have after it, on its line, to be one.
+@inline
+priv fn follows_modifier(parser: Parser) -> bool {
+    !parser.token.after_line_break && starts_member_name(parser)
+}
+
+@inline
+priv fn starts_member_name(parser: Parser) -> bool {
+    let kind = parser.token.kind
+    is_name(kind) || kind is .LeftBracket | .LeftBrace | .Star | .Ellipsis | .StringLiteral | .NumberLiteral
+        | .BigIntLiteral | .PrivateName
+}
+
+priv fn parse_call_signature(mut parser: Parser, start: u32, is_constructor: bool) -> NodeId fails { Error } {
+    let signature = parse_signature(mut parser, .Normal, .Colon)?
+    end_type_member(mut parser)?
+    finish(mut parser, start, .CallSignature { signature, is_constructor })
+}
+
+// At `[`: `[a: T]`, not `[a]` or `[a.b]`.
+priv fn starts_index_signature(mut parser: Parser) -> bool fails { Error } {
+    let before = checkpoint(parser)
+    step(mut parser)?
+    let has_name = is_identifier(parser.token.kind)
+    if has_name { step(mut parser)? }
+    let is_index = has_name && parser.token.kind is .Colon | .Comma
+    rewind(mut parser, before)
+    is_index
+}
+
+priv fn parse_index_signature(
+    mut parser: Parser,
+    start: u32,
+    is_readonly: bool,
+    is_static: bool,
+) -> NodeId fails { Error } {
+    step(mut parser)?
+    let first = parser.token.start
+    let name = parse_name(mut parser, .Binding)?
+    if parser.token.kind != .Colon { fail expected(parser, .Colon) }
+    let parameter = parse_annotation(mut parser, first, name)?
+    expect(mut parser, .RightBracket)?
+    expect(mut parser, .Colon)?
+    let type = parse_inner_type(mut parser)?
+    end_type_member(mut parser)?
+    finish(mut parser, start, .IndexSignature { parameter, type, is_readonly, is_static })
+}
+
+// A property or a method. `name` is the word that was read as something else first.
+@inline
+priv fn end_property(
+    mut parser: Parser,
+    start: u32,
+    name: Option<Token>,
+    kind: MethodKind,
+    is_readonly: bool,
+) -> NodeId fails { Error } {
+    let is_computed = name is .None && parser.token.kind == .LeftBracket
+    let key = if name is .Some(word) {
+        push_node(mut parser.tree, word.start, word.end, .Name { has_escape: false })
+    } else {
+        parse_key(mut parser)?
+    }
+    if is_computed { check_type_key(parser.tree, key)? }
+    let is_optional = parser.token.kind == .Question
+    if is_optional { advance(mut parser)? }
+    if kind != .Method || parser.token.kind is .LeftParen | .Less {
+        if kind != .Method && is_optional { fail Error { at: start, kind: .MarkOutOfPlace } }
+        if is_readonly { fail Error { at: start, kind: .ModifierOutOfPlace } }
+        let signature = parse_signature(mut parser, .Normal, .Colon)?
+        check_accessor(parser.tree, signature, kind)?
+        end_type_member(mut parser)?
+        let data: Node.Data = .MethodSignature { key, signature, kind, is_computed, is_optional, is_static: false }
+        return finish(mut parser, start, data)
+    }
+    let type: Option<NodeId> = .None
+    if parser.token.kind == .Colon {
+        advance(mut parser)?
+        type = .Some(parse_type(mut parser)?)
+    }
+    end_type_member(mut parser)?
+    finish(mut parser, start, .PropertySignature { key, type, is_computed, is_optional, is_readonly })
+}
+
+// `[a.b]` or a literal: the name must be known without running code.
+priv fn check_type_key(tree: Tree, key: NodeId) fails { Error } {
+    let inner = key
+    loop {
+        match tree.node(inner).data {
+            .Member { object, is_optional: false, .. } => inner = object,
+            .Unary { argument, operator: .Minus | .Plus } => inner = argument,
+            .Reference { .. } | .String { .. } | .Number { .. } => return,
+            .Template { parts } if tree.list(parts).len() == 1 => return,
+            _ => fail Error { at: tree.node(key).start, kind: .ComputedTypeKey },
+        }
+    }
+}

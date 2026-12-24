@@ -1,0 +1,179 @@
+namespace lava
+
+@derive(Copy, Eq, Hash, Show)
+priv struct NameId { priv raw: u32 }
+
+// A name and what the walk knows of it now. They are used together, so they lie together.
+@derive(Copy)
+priv struct Name {
+    // The first 16 bytes, with zeros after a shorter name.
+    low: u64,
+    high: u64,
+    start: u32,
+    len: u32,
+    // Whether `start` is a place in `Names.others`.
+    is_other: bool = false,
+    // What the name means at one place, for `resolve`.
+    current: Option<SymbolId> = .None,
+    // One more than the index of the last one, or 0.
+    variable: u32 = 0,
+    symbol: u32 = 0,
+}
+
+// The upper half of a slot is that of the hash, the lower half is one more than the name.
+priv struct Names {
+    all: Vec<Name>,
+    slots: Vec<u64>,
+    // How far to shift a hash for its slot.
+    shift: u64,
+    // The text of names that the source does not spell out: decoded, or from the caller.
+    others: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+@derive(Copy)
+priv struct NameKey {
+    low: u64,
+    high: u64,
+    hash: u64,
+}
+
+priv const LOW_MASKS: [u64; 17] = name_masks(0)
+priv const HIGH_MASKS: [u64; 17] = name_masks(8)
+
+// The bits of the bytes from `first` on that belong to a name of each length.
+priv fn name_masks(first: u64) -> [u64; 17] {
+    let masks = [0u64; 17]
+    for len in 0..17 {
+        for i in 0..8 {
+            if first + i < len { masks[len] |= 0xFFu64 << (8 * i) }
+        }
+    }
+    masks
+}
+
+priv fn names_with_room(count: u64) -> Names {
+    let bits: u64 = 6
+    while (1u64 << bits) < count { bits += 1 }
+    Names { all: Vec.with_capacity(count / 2), slots: Vec.filled(1u64 << bits, 0), shift: 64 - bits }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn key_of(text: [u8], start: u64, len: u64) -> NameKey {
+    if start + 16 > text.len() || len > 16 { return rare_key(text[start..start + len]) }
+    let low = std.bytes.load_u64_le(text, start) & LOW_MASKS[len]
+    let high = std.bytes.load_u64_le(text, start + 8) & HIGH_MASKS[len]
+    NameKey { low, high, hash: hash_of(low, high) }
+}
+
+// A long name, or one near the end of the text.
+@inline(never)
+@overflow(wrap)
+priv fn rare_key(name: [u8]) -> NameKey {
+    if name.len() <= 16 {
+        let bytes = [0u8; 16]
+        for i in 0..name.len() { bytes[i] = name[i] }
+        let (low, high) = (std.bytes.load_u64_le(bytes, 0), std.bytes.load_u64_le(bytes, 8))
+        return NameKey { low, high, hash: hash_of(low, high) }
+    }
+    let (low, high) = (std.bytes.load_u64_le(name, 0), std.bytes.load_u64_le(name, 8))
+    let hash = hash_of(low, high)
+    let at: u64 = 16
+    while at + 8 < name.len() {
+        hash = hash_of(hash ^ std.bytes.load_u64_le(name, at), high)
+        at += 8
+    }
+    NameKey { low, high, hash: hash_of(hash ^ std.bytes.load_u64_le(name, name.len() - 8), high) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_of(low: u64, high: u64) -> u64 {
+    let mixed = (low ^ (high.rotate_left(29))) * 0x9E3779B97F4A7C15
+    (mixed ^ (mixed >> 32)) * 0xD6E8FEB86659FD93
+}
+
+priv const TAG: u64 = 0xFFFFFFFF00000000
+
+// The name that stands in the source from `start` on.
+@inline(always)
+priv fn intern(mut names: Names, source: [u8], start: u32, len: u32) -> NameId {
+    let key = key_of(source, start.to_u64(), len.to_u64())
+    let mask = names.slots.len() - 1
+    let at = key.hash >> names.shift
+    while names.slots[at] != 0 {
+        let slot = names.slots[at]
+        if (slot ^ key.hash) & TAG == 0 {
+            let id = NameId { raw: slot.to_u32() - 1 }
+            let name = names.all[id.raw.to_u64()]
+            let is_same = name.low == key.low && name.high == key.high && name.len == len
+            if is_same && (len <= 16 || is_long_name(names, source, id, start)) { return id }
+        }
+        at = (at + 1) & mask
+    }
+    let text = source[start.to_u64()..start.to_u64() + len.to_u64()]
+    find_or_add(mut names, source, text, key, Name { low: key.low, high: key.high, start, len })
+}
+
+@inline(never)
+priv fn is_long_name(names: Names, source: [u8], id: NameId, start: u32) -> bool {
+    let text = text_of_name(names, source, id)
+    let other = source[start.to_u64()..start.to_u64() + text.len()]
+    let at: u64 = 16
+    while at + 8 < text.len() {
+        if std.bytes.load_u64_le(text, at) != std.bytes.load_u64_le(other, at) { return false }
+        at += 8
+    }
+    std.bytes.load_u64_le(text, text.len() - 8) == std.bytes.load_u64_le(other, text.len() - 8)
+}
+
+// A name that the source does not spell out.
+priv fn intern_other(mut names: Names, source: [u8], text: [u8]) -> NameId {
+    let key = key_of(text, 0, text.len())
+    let (start, count) = (names.others.len(), names.all.len())
+    let name = Name { low: key.low, high: key.high, start: start.to_u32(), len: text.len().to_u32(), is_other: true }
+    let id = find_or_add(mut names, source, text, key, name)
+    if names.all.len() > count { names.others.push_bytes(text) }
+    id
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn find_or_add(mut names: Names, source: [u8], text: [u8], key: NameKey, name: Name) -> NameId {
+    if names.all.len() * 2 >= names.slots.len() { grow(mut names, source) }
+    let mask = names.slots.len() - 1
+    let at = key.hash >> names.shift
+    while names.slots[at] != 0 {
+        let slot = names.slots[at]
+        let id = NameId { raw: slot.to_u32() - 1 }
+        if (slot ^ key.hash) & TAG == 0 && text_of_name(names, source, id) == text { return id }
+        at = (at + 1) & mask
+    }
+    let id = names.all.len().to_u32()
+    names.all.push(name)
+    names.slots[at] = (key.hash & TAG) | (id + 1).to_u64()
+    NameId { raw: id }
+}
+
+@inline(never)
+priv fn grow(mut names: Names, source: [u8]) {
+    let slots: Vec<u64> = Vec.filled(names.slots.len() * 2, 0)
+    let shift = names.shift - 1
+    let mask = slots.len() - 1
+    for i in 0..names.all.len() {
+        let text = text_of_name(names, source, NameId { raw: i.to_u32() })
+        let hash = key_of(text, 0, text.len()).hash
+        let at = hash >> shift
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (hash & TAG) | (i + 1)
+    }
+    names.slots = move slots
+    names.shift = shift
+}
+
+priv fn text_of_name(names: Names, source: [u8], id: NameId) -> [u8] {
+    let name = names.all[id.raw.to_u64()]
+    let from = name.start.to_u64()
+    let to = from + name.len.to_u64()
+    if name.is_other { names.others.view_of()[from..to] } else { source[from..to] }
+}

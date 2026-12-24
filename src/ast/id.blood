@@ -1,0 +1,21 @@
+namespace lava
+
+/// The index of a node in `Tree.nodes`. It is only valid for the tree that it came from.
+// No `@repr(transparent)`: it takes the room of an absent id away, and `Option<NodeId>` grows to 8 bytes.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct NodeId { priv raw: std.NonMaxU32 }
+
+/// The index of a list in `Tree.lists` or `Pattern.lists`. It is only valid for the tree or pattern that it came from.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct ListId { priv raw: u32 }
+
+// `Ordinal.of` of `std` is only a hint to expand, and each node needs an id: calls to it cost 1.8 cycles per token.
+@inline(always)
+priv fn node_id(index: u64) -> NodeId {
+    let raw = index.to_u32()
+    // The other branch stops the program.
+    if raw < std.u32.MAX { NodeId { raw } } else { NodeId { raw: std.NonMaxU32(raw) } }
+}
+
+@inline(always)
+priv fn list_id(index: u64) -> ListId { ListId { raw: index.to_u32() } }

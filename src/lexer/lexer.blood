@@ -1,0 +1,116 @@
+/// The lexer. It reads tokens on demand and collects the comments between them.
+namespace lava
+
+/// The HTML-like comments `<!--` and `-->` are only recognized in `Script` mode.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Lexer.Mode { Script, Module }
+
+/// A lexer for one source. It is public only for the tools of this repository, and may change.
+pub struct Lexer {
+    priv source: [u8],
+    priv mode: Lexer.Mode,
+    priv at: u64,
+    priv blocks: Blocks,
+    /// The comments read so far, in source order.
+    pub comments: Vec<Comment>,
+    priv texts: Texts,
+}
+
+/// A lexer at the start of `source`. A `#!` line is read at once, as a comment.
+pub fn Lexer.new(source: [u8], mode: Lexer.Mode) -> Lexer requires source.len() <= std.u32.MAX.to_u64() {
+    let lexer = Lexer { source, mode, at: 0, blocks: Blocks {}, comments: [], texts: Texts {} }
+    if has_text(source, 0, "#!") { lexer.at = skip_line_comment(source, 0, .Hashbang, mut lexer.comments) }
+    lexer.blocks.start = source.len() + BLOCK
+    seek(mut lexer.blocks, source, lexer.at)
+    lexer
+}
+
+/// Reads the next token. At the end of the source, every call returns `End`.
+@inline(always)
+pub fn Lexer.next(mut lexer: Lexer) -> Token fails { Error } {
+    let token = Token { start: 0, end: 0, kind: .End }
+    next_into(mut lexer, mut token)?
+    token
+}
+
+/// Reads a RegExp literal. `token` is the `/` or `/=` that it starts with.
+pub fn Lexer.rescan_regexp(mut lexer: Lexer, token: Token) -> Token fails { Error } {
+    end_scan(mut lexer, token.start.to_u64(), scan_regexp(lexer.source, token.start.to_u64())?, token.after_line_break)
+}
+
+/// Reads the next part of a template, a `TemplateMiddle` or `TemplateTail`. `token` is the `}` that it starts with.
+pub fn Lexer.rescan_template(mut lexer: Lexer, token: Token) -> Token fails { Error } {
+    let start = token.start.to_u64()
+    let scanned = scan_template(lexer.source, start)?
+    if scanned.needs_decoding { note_text(mut lexer.texts, lexer.source, start, scanned) }
+    end_scan(mut lexer, start, scanned, token.after_line_break)
+}
+
+// `next` for the hot path: the token goes to its place at once, not through a result. With `Names`, for the place after
+// a `.`, a keyword may come as an `Identifier`.
+@inline(always)
+priv fn next_into(mut lexer: Lexer, mut token: Token, words: Words = .Keywords) fails { Error } {
+    let is_read = read_quick(lexer.source, mut lexer.at, mut lexer.blocks, mut lexer.texts, mut token, words)
+    if !is_read { token = next_rare(mut lexer)? }
+}
+
+@inline(never)
+priv fn next_rare(mut lexer: Lexer) -> Token fails { Error } {
+    let trivia = read_trivia(mut lexer)?
+    let start = trivia.end
+    let after_line_break = trivia.has_line_break
+    seek(mut lexer.blocks, lexer.source, start)
+    let token = Token { start: 0, end: 0, kind: .End }
+    if read_quick(lexer.source, mut lexer.at, mut lexer.blocks, mut lexer.texts, mut token, .Keywords) {
+        return Token { after_line_break, ..token }
+    }
+    if start >= lexer.source.len() {
+        lexer.at = start
+        return Token { start: start.to_u32(), end: start.to_u32(), kind: .End, after_line_break }
+    }
+    let scanned = scan_token(lexer.source, start)?
+    if scanned.needs_decoding { note_text(mut lexer.texts, lexer.source, start, scanned) }
+    end_scan(mut lexer, start, scanned, after_line_break)
+}
+
+@inline(always)
+priv fn scan_token(source: [u8], at: u64) -> Scanned fails { Error } {
+    match byte_class_at(source, at) {
+        .Word | .NonAscii => scan_word(source, at)?,
+        .Lone => Scanned { end: (at + 1).to_u32(), kind: LONE_KINDS[source[at].to_u64()] },
+        .Dot if std.text.is_ascii_digit(byte_at(source, at + 1)) => scan_number(source, at)?,
+        .Dot | .Operator | .Slash | .HtmlComment => scan_symbol(source, at)?,
+        .Quote => scan_string(source, at)?,
+        .Digit => scan_number(source, at)?,
+        .Backtick => scan_template(source, at)?,
+        .Hash => scan_private_name(source, at)?,
+        .Space | .LineBreak | .Unknown => fail error_at(.InvalidCharacter, at),
+    }
+}
+
+priv fn rescan_greater(mut lexer: Lexer, token: Token) -> Token {
+    end_scan(mut lexer, token.start.to_u64(), scan_greater(lexer.source, token.start.to_u64()), token.after_line_break)
+}
+
+// Back to where a token ended that was read before.
+@inline(never)
+priv fn rewind_lexer(mut lexer: Lexer, at: u64, comments: u64) {
+    lexer.at = at
+    lexer.comments.truncate(comments)
+    rewind_texts(mut lexer.texts, at)
+    seek_block(mut lexer.blocks, lexer.source, at - at % BLOCK)
+    lexer.blocks.starts &= std.u64.MAX << (at % BLOCK)
+}
+
+// After a `<<` that is two: at the second `<`.
+priv fn split_shift(token: Token) -> Token {
+    Token { start: token.start + 1, kind: .Less, ..token }
+}
+
+@inline(always)
+priv fn end_scan(mut lexer: Lexer, start: u64, scanned: Scanned, after_line_break: bool) -> Token {
+    lexer.at = scanned.end.to_u64()
+    seek(mut lexer.blocks, lexer.source, lexer.at)
+    token_of(start, scanned, after_line_break)
+}

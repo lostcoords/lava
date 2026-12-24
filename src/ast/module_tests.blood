@@ -1,0 +1,48 @@
+namespace lava
+
+priv fn exports_of(source: str) -> str fails { Error } {
+    let bytes = std.bytes.of_str(source)
+    let tree = parse(bytes, Options { goal: .Module })?
+    let text = [std.text.from_utf8_lossy(tree.text(node_id(i)) ?? b"") for i in 0..tree.nodes().len()]
+    let lines: Vec<str> = []
+    for one in tree.module_record().exports {
+        let name = match one.name {
+            .Default => "default",
+            .Star => "*",
+            .Name { id } => text[id.index()].clone(),
+        }
+        let from = match one.from {
+            .Local { name: .None } => "value",
+            .Local { name: .Some(id) } => text[id.index()].clone(),
+            .Module { specifier, name: import } => {
+                let taken = match import {
+                    .Default => "default",
+                    .Namespace => "*",
+                    .Source => "source",
+                    .Name { id } => text[id.index()].clone(),
+                }
+                "$taken of ${text[specifier.index()]}"
+            },
+        }
+        lines.push("$name: $from")
+    }
+    std.text.join(lines, ", ")
+}
+
+test "an export is a variable, a value or a name of another module" {
+    assert exports_of("export const a = 1, { b: [c] } = a; export { a as d }; export default a")?
+        == "a: a, c: c, d: a, default: value"
+    assert exports_of("export * from 'a'; export * as b from 'a'; export { c as d } from 'e'")?
+        == "*: * of a, b: * of a, d: c of e"
+    // What is only imported is not a variable here, but the namespace of a module is one.
+    let imports = "import a, { b as c } from 'd'; import * as e from 'd'; import source f from 'g'"
+    assert exports_of("$imports; export { a, c, e, f }")?
+        == "a: default of d, c: b of d, e: e, f: source of g"
+}
+
+test "an import that a wrong guess read is there once" {
+    let source = std.bytes.of_str("a = b ? (c, import('d')) : e => import('f')")
+    let tree = parse(source, Options { dialect: .TypeScript })?
+    let starts = [tree.node(id).start for id in tree.import_expressions]
+    assert starts == [12, 32]
+}

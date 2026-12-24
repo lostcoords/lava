@@ -1,0 +1,34 @@
+namespace lava
+
+// https://tc39.es/ecma262/#sec-strict-mode-of-ecmascript
+priv fn need_sloppy(mut parser: Parser, at: u32) fails { Error } {
+    if parser.context.is_strict { return refuse(mut parser, at, .StrictMode)? }
+    let last = parser.last_sloppy ?? 0
+    parser.last_sloppy = .Some(std.num.max(last, at))
+}
+
+// At a directive `"use strict"` of the function whose name or parameters start at `head`.
+priv fn start_strict(mut parser: Parser, at: u32, head: u32, is_simple: bool) fails { Error } {
+    if !is_simple { refuse(mut parser, at, .DirectiveNeedsPlainParameters)? }
+    if parser.last_sloppy is .Some(sloppy) && sloppy >= head { refuse(mut parser, sloppy, .StrictMode)? }
+    parser.context.is_strict = true
+}
+
+@inline
+priv fn is_use_strict(source: [u8], node: view Node) -> bool {
+    node.end - node.start == 12 && source[node.start.to_u64() + 1..node.end.to_u64() - 1] == b"use strict"
+}
+
+// https://tc39.es/ecma262/#sec-functiondeclarationinstantiation, IsSimpleParameterList
+priv fn is_simple(tree: Tree, signature: NodeId) -> bool {
+    let .Signature { parameters, .. } = tree.node(signature).data else { return false }
+    for parameter in tree.list(parameters) {
+        let is_plain = match tree.node(bare_item(tree, parameter)).data {
+            .Binding { .. } | .TypeParameters { .. } | .ThisParameter { .. } => true,
+            .Typed { target, .. } => tree.node(target).data is .Binding { .. },
+            _ => false,
+        }
+        if !is_plain { return false }
+    }
+    true
+}

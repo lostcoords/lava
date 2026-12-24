@@ -1,0 +1,24 @@
+namespace lava.examples.globals
+
+/// Prints the global names that a script uses, with their places: `blood run lava.examples.globals.main -- app.js`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let source = std.sys.Fs.read(std.os.args()[0])?
+    let tree = lava.parse(source) catch { error => return report(source, error)? }
+    let found = lava.analyze(tree) catch { error => return report(source, error)? }
+    let references = found.references()
+    // The last one of the source comes first.
+    for i in 0..references.len() {
+        let reference = references[references.len() - 1 - i]
+        if reference.symbol is .Some(_) { continue }
+        let place = lava.Location.at(source, tree.node(reference.node).start)
+        let name = std.text.from_utf8_lossy(tree.text(reference.node) ?? b"")
+        std.sys.Stdio.write_out("${place.line}:${place.column} $name\n")?
+    }
+    0
+}
+
+priv fn report(source: [u8], error: lava.Error) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let place = error.location(source)
+    std.sys.Stdio.write_out("${place.line}:${place.column} ${error.message(source)}\n")?
+    1
+}

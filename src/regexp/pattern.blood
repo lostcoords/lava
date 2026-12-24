@@ -1,0 +1,283 @@
+/// The parser for RegExp patterns, and their AST.
+namespace lava
+
+/// The grammar that the flags of a RegExp select: `Unicode` for `u`, `Sets` for `v`, and `Plain` for neither.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Pattern.Mode { Plain, Unicode, Sets }
+
+priv struct NamedUse {
+    at: u32,
+    text: str,
+}
+
+@derive(Copy)
+priv struct GroupCount {
+    count: u32,
+    has_names: bool,
+}
+
+priv struct PatternParser {
+    source: [u8],
+    at: u64 = 0,
+    end: u64 = 0,
+    from: u64 = 0,
+    mode: Pattern.Mode = .Plain,
+    // The second half of a character that is two units, when only the first was taken.
+    low: Option<u32> = .None,
+    pattern: Pattern = Pattern {},
+    pending: Vec<PieceId> = [],
+    names: Vec<str> = [],
+    // Those of groups that a match can have together with the group that is read now.
+    near: Set<str> = Set.new(),
+    uses: Vec<NamedUse> = [],
+    // Counted when an escape asks for it.
+    groups: Option<GroupCount> = .None,
+    depth: u32 = 0,
+}
+
+/// Parses a RegExp pattern: the text between the slashes of a literal, or the first argument of `new RegExp`. A lone
+/// surrogate is encoded as three bytes: https://wtf-8.codeberg.page/.
+pub fn Pattern.parse(
+    source: [u8],
+    mode: Pattern.Mode,
+) -> Pattern fails { Error } requires source.len() < std.u32.MAX.to_u64() {
+    let parser = PatternParser { source }
+    read_pattern(mut parser, 0, source.len(), mode)?
+    let PatternParser { pattern, .. } = move parser
+    pattern
+}
+
+/// The name of a group, with escapes decoded. `at` is the `name` offset of a `Group` or `NamedReference`, and `source`
+/// must be the pattern that was parsed.
+pub fn Pattern.group_name(source: [u8], at: u32) -> str fails { Error } {
+    let parser = PatternParser { source, at: at.to_u64() - 1, end: source.len() }
+    take_group_name(mut parser)?
+}
+
+// May be called again: it keeps the memory of the pattern before. The caller sets `depth`.
+priv fn read_pattern(mut parser: PatternParser, start: u64, end: u64, mode: Pattern.Mode) fails { Error } {
+    parser.from = start
+    parser.at = start
+    parser.end = end
+    parser.mode = mode
+    parser.low = .None
+    parser.pattern.pieces.clear()
+    parser.pattern.lists.clear()
+    parser.pattern.lists.push(piece_id(0))
+    parser.pattern.group_count = 0
+    parser.pending.clear()
+    parser.names.clear()
+    parser.near.clear()
+    parser.uses.clear()
+    parser.groups = .None
+    let _ = parse_disjunction(mut parser)?
+    if parser.at < end { fail pattern_error(.UnmatchedParenthesis, parser.at) }
+    if parser.uses.len() == 0 { return }
+    let known: Set<str> = Set.new()
+    for name in parser.names { let _ = known.insert(name.clone()) }
+    for used in parser.uses {
+        if !known.contains(used.text) {
+            fail Error { at: used.at, kind: .Pattern { fault: .UnknownGroupName } }
+        }
+    }
+}
+
+@inline
+priv fn piece_id(index: u64) -> PieceId { std.arena.Ordinal.of(index) }
+
+@cold
+priv fn pattern_error(fault: Pattern.Fault, at: u64) -> Error {
+    Error { at: at.to_u32(), kind: .Pattern { fault } }
+}
+
+priv fn add_piece(mut parser: PatternParser, start: u64, data: Piece.Data) -> PieceId {
+    let id = piece_id(parser.pattern.pieces.len())
+    parser.pattern.pieces.push(Piece { start: start.to_u32(), end: parser.at.to_u32(), data })
+    id
+}
+
+priv fn push_piece(mut parser: PatternParser, start: u64, data: Piece.Data) {
+    let id = add_piece(mut parser, start, data)
+    parser.pending.push(id)
+}
+
+priv fn close_pieces(mut parser: PatternParser, from: u64) -> ListId {
+    let count = parser.pending.len() - from
+    if count == 0 { return list_id(0) }
+    let id = list_id(parser.pattern.lists.len())
+    parser.pattern.lists.push(piece_id(count))
+    for i in from..parser.pending.len() { parser.pattern.lists.push(parser.pending[i]) }
+    parser.pending.truncate(from)
+    id
+}
+
+// The byte that comes next: 0 at the end, and 0xFF before the second half of a character.
+@inline
+priv fn peek(parser: PatternParser) -> u8 { peek_at(parser, 0) }
+
+@inline
+priv fn peek_at(parser: PatternParser, offset: u64) -> u8 {
+    if parser.low is .Some(_) { return 0xFF }
+    if parser.at + offset < parser.end { parser.source[parser.at + offset] } else { 0 }
+}
+
+@inline
+priv fn is_done(parser: PatternParser) -> bool {
+    parser.low is .None && parser.at >= parser.end
+}
+
+@inline
+priv fn skip(mut parser: PatternParser, byte: u8) -> bool {
+    if peek(parser) != byte || is_done(parser) { return false }
+    parser.at += 1
+    true
+}
+
+// Where the next unit starts. The two halves of a character are at one place.
+priv fn unit_start(parser: PatternParser) -> u64 {
+    if parser.low is .Some(_) { parser.at - 4 } else { parser.at }
+}
+
+// A code point with `u` or `v`, else a UTF-16 unit.
+priv fn take_unit(mut parser: PatternParser) -> u32 {
+    if parser.low is .Some(low) {
+        parser.low = .None
+        return low
+    }
+    let source = parser.source
+    let at = parser.at
+    // A surrogate in WTF-8.
+    if source[at] == 0xED && byte_at(source, at + 1) >= 0xA0 && at + 2 < parser.end {
+        parser.at += 3
+        return 0xD000 | ((source[at + 1] & 0x3F).to_u32() << 6) | (source[at + 2] & 0x3F).to_u32()
+    }
+    let char = char_at(source, at)
+    parser.at += char.len
+    let c: u32 = char.c
+    if parser.mode != .Plain || c < 0x10000 { return c }
+    parser.low = .Some(0xDC00 + ((c - 0x10000) & 0x3FF))
+    0xD800 + ((c - 0x10000) >> 10)
+}
+
+// https://tc39.es/ecma262/#prod-Disjunction
+priv fn parse_disjunction(mut parser: PatternParser) -> PieceId fails { Error } {
+    if parser.depth == MAX_DEPTH { fail error_at(.TooDeep, parser.at) }
+    parser.depth += 1
+    let start = parser.at
+    let from = parser.pending.len()
+    let first_name = parser.names.len()
+    loop {
+        let alternative_name = parser.names.len()
+        parse_alternative(mut parser)?
+        // https://tc39.es/ecma262/#sec-mightbothparticipate: two alternatives do not match together.
+        for i in alternative_name..parser.names.len() { let _ = parser.near.remove(parser.names[i]) }
+        if !skip(mut parser, '|') { break }
+    }
+    for i in first_name..parser.names.len() { let _ = parser.near.insert(parser.names[i].clone()) }
+    let alternatives = close_pieces(mut parser, from)
+    parser.depth -= 1
+    add_piece(mut parser, start, .Disjunction { alternatives })
+}
+
+priv fn parse_alternative(mut parser: PatternParser) fails { Error } {
+    let start = parser.at
+    let from = parser.pending.len()
+    while !is_done(parser) && peek(parser) != '|' && peek(parser) != ')' { parse_term(mut parser)? }
+    let terms = close_pieces(mut parser, from)
+    push_piece(mut parser, start, .Alternative { terms })
+}
+
+// https://tc39.es/ecma262/#prod-Term, and without `u` and `v` https://tc39.es/ecma262/#prod-annexB-Term
+priv fn parse_term(mut parser: PatternParser) fails { Error } {
+    let start = unit_start(parser)
+    let is_plain = parser.mode == .Plain
+    match peek(parser) {
+        '^' => return push_single(mut parser, .Start),
+        '$' => return push_single(mut parser, .End),
+        '\\' if peek_at(parser, 1) is 'b' | 'B' => {
+            let is_word = peek_at(parser, 1) == 'b'
+            parser.at += 2
+            push_piece(mut parser, start, if is_word { .WordBoundary } else { .NotWordBoundary })
+            return
+        },
+        '*' | '+' | '?' => fail pattern_error(.NothingToRepeat, start),
+        '{' => {
+            if !is_plain || take_quantifier(mut parser)? is .Some(_) {
+                fail pattern_error(.NothingToRepeat, start)
+            }
+            push_single(mut parser, .Character { value: '{' })
+        },
+        '}' | ']' if !is_plain => fail pattern_error(.LoneBracket, start),
+        '.' => push_single(mut parser, .Dot),
+        '(' => if !parse_group(mut parser)? { return },
+        '[' => {
+            let class = parse_pattern_class(mut parser)?
+            parser.pending.push(class)
+        },
+        '\\' => {
+            let data = parse_escape(mut parser, .Atom)?
+            push_piece(mut parser, start, data)
+        },
+        _ => {
+            let value = take_unit(mut parser)
+            push_piece(mut parser, start, .Character { value })
+        },
+    }
+    let .Some(repeat) = take_quantifier(mut parser)? else { return }
+    let is_lazy = skip(mut parser, '?')
+    let atom = parser.pending.pop() ?? piece_id(0)
+    push_piece(mut parser, start, .Quantifier { atom, min: repeat.min, max: repeat.max, is_lazy })
+}
+
+priv fn push_single(mut parser: PatternParser, data: Piece.Data) {
+    let start = parser.at
+    parser.at += 1
+    push_piece(mut parser, start, data)
+}
+
+@derive(Copy)
+priv struct Repeat {
+    min: u32,
+    max: Option<std.NonMaxU32>,
+}
+
+// https://tc39.es/ecma262/#prod-QuantifierPrefix. A `{` that starts none stays.
+priv fn take_quantifier(mut parser: PatternParser) -> Option<Repeat> fails { Error } {
+    let start = parser.at
+    match peek(parser) {
+        '*' => { parser.at += 1; return .Some(Repeat { min: 0, max: .None }) },
+        '+' => { parser.at += 1; return .Some(Repeat { min: 1, max: .None }) },
+        '?' => { parser.at += 1; return .Some(Repeat { min: 0, max: std.NonMaxU32.new(1) }) },
+        '{' => parser.at += 1,
+        _ => return .None,
+    }
+    let min = take_number(mut parser)
+    let max = min
+    if min is .Some(_) && skip(mut parser, ',') { max = take_number(mut parser) }
+    let .Some(least) = min else {
+        parser.at = start
+        return .None
+    }
+    if !skip(mut parser, '}') {
+        parser.at = start
+        return .None
+    }
+    if max is .Some(most) && most < least { fail pattern_error(.RepeatOutOfOrder, start) }
+    .Some(Repeat { min: clip(least), max: if max is .Some(most) { std.NonMaxU32.new(clip(most)) } else { .None } })
+}
+
+priv fn clip(value: u64) -> u32 {
+    std.num.min(value, std.u32.MAX.to_u64() - 1).to_u32()
+}
+
+// Digits, or none. A number that is too large stays at 10 ** 18.
+priv fn take_number(mut parser: PatternParser) -> Option<u64> {
+    let start = parser.at
+    let value: u64 = 0
+    while std.text.is_ascii_digit(peek(parser)) {
+        value = std.num.min(value * 10 + (peek(parser) - '0').to_u64(), 1_000_000_000_000_000_000)
+        parser.at += 1
+    }
+    if parser.at == start { .None } else { .Some(value) }
+}

@@ -1,0 +1,19 @@
+namespace lava.race.parser
+
+// Its own program: with the loop of `lexer.blood` in it, the compiler builds another and slower parser.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, lava.Error } {
+    let path = std.os.args()[0]
+    let source = std.sys.Fs.read(path)?
+    let options = lava.race.options_of(path)
+    let line = lava.race.time("parse", { => parse(source, options)? }, { found => found.0.nodes().len() })?
+    std.sys.Stdio.write_out(line)?
+    0
+}
+
+// oxc makes the record of a module while it parses.
+@inline(always)
+priv fn parse(source: [u8], options: lava.Options) -> (lava.Tree, lava.ModuleRecord) fails { lava.Error } {
+    let tree = lava.parse(source, options)?
+    let record = if options.goal is .Module { tree.module_record() } else { lava.ModuleRecord {} }
+    (move tree, move record)
+}

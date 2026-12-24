@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+out=target/verify
+# Else a planted bug can link the old code: https://github.com/anomalyco/blood/issues/2519
+export BLOOD_QUERY_V2_COLD=1
+usage() {
+  cat <<'EOF'
+usage: verify-lava COMMAND
+  doctor                  tools, versions, corpus and commit; changes nothing
+  test [BLOOD ARGS]       the Blood tests in release, such as: test -k LineTerminator
+  sweep COUNT TEXT        run the seeded tests whose name has TEXT on seeds 0 to COUNT-1
+  break FILE OLD NEW      replace OLD with NEW in a scratch copy; PASS only when a test fails there
+Each step keeps command.txt, output.txt and exit-code.txt in target/verify/STEP/.
+EOF
+}
+step() {
+  name=$1; shift
+  mkdir -p "$out/$name"
+  printf '%s\n' "$*" > "$out/$name/command.txt"
+  git rev-parse -q --verify HEAD > "$out/$name/commit.txt" || echo none > "$out/$name/commit.txt"
+  git status --short >> "$out/$name/commit.txt"
+  code=0
+  "$@" > "$out/$name/output.txt" 2>&1 || code=$?
+  echo "$code" > "$out/$name/exit-code.txt"
+}
+report() {
+  tail -n "${2:-12}" "$out/$1/output.txt"
+  if [ "$code" = 0 ]; then echo "PASS $1 ($out/$1)"; else echo "FAIL $1, exit $code ($out/$1)"; exit 1; fi
+}
+command=${1:-}; [ $# -gt 0 ] && shift
+case "$command" in
+  doctor)
+    code=0
+    for tool in blood node; do
+      if version=$("$tool" --version 2>&1); then echo "$tool: $version"; else echo "$tool: missing"; code=1; fi
+    done
+    echo "commit: $(git log -1 --format='%h %s' 2>/dev/null || echo none), $(git status --short | wc -l | tr -d ' ') changed paths"
+    [ -f target/corpus/terser/dist/bundle.min.js ] && [ -d target/test262/test ] || { echo "corpus: missing, run: tools/fetch.sh"; code=1; }
+    exit "$code" ;;
+  test) step test blood test . --release "$@"; report test ;;
+  sweep)
+    [ $# = 2 ] || { usage; exit 2; }
+    step sweep blood test . --release --seeds "0:$1" -k "$2"; report sweep ;;
+  break)
+    [ $# = 3 ] || { usage; exit 2; }
+    case "$1" in
+      *_tests.blood) echo "FAIL break: $1 is a test; break the code that it guards"; exit 2 ;;
+      src/*.blood) ;;
+      *) echo "FAIL break: $1 is not a Blood file of src/"; exit 2 ;;
+    esac
+    scratch=$out/break/scratch
+    trap 'rm -rf "$scratch"' EXIT
+    rm -rf "$scratch"; mkdir -p "$scratch"
+    cp -R src package.blood package.lock "$scratch/"
+    OLD=$2 NEW=$3 node -e '
+      const fs = require("fs"), f = process.argv[1], s = fs.readFileSync(f, "utf8"), n = s.split(process.env.OLD).length - 1;
+      if (n !== 1) { console.error(`OLD is ${n} times in the file; it must be there once`); process.exit(2); }
+      fs.writeFileSync(f, s.split(process.env.OLD).join(process.env.NEW));' "$scratch/$1"
+    step break sh -c 'cd "$1" && blood check . && echo CHECKED && blood test . --release' sh "$scratch"
+    tail -n 12 "$out/break/output.txt"
+    grep -q '^CHECKED$' "$out/break/output.txt" || { echo "FAIL break: the broken copy does not compile, so no test ran"; exit 1; }
+    [ "$code" != 0 ] || { echo "FAIL break: every test passes on the broken copy"; exit 1; }
+    echo "PASS break: a test caught it ($out/break)" ;;
+  *) usage; exit 2 ;;
+esac

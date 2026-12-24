@@ -1,0 +1,37 @@
+namespace lava.values
+
+// The first value that the source holds.
+priv fn first_value(source: [u8]) -> str fails { lava.Error } {
+    let tree = lava.parse(source)?
+    for i in 0..tree.nodes().len() {
+        match tree.nodes()[i].data {
+            .Number { value } => {
+                let out: Vec<u8> = []
+                out.push_hex(value.to_f64().to_bits(), 16, .Lower)
+                return std.text.from_utf8_lossy(out.view_of())
+            },
+            .String { .. }
+            | .TemplateElement { .. }
+            | .Name { .. } => return lava.trees.hex(tree.text(std.arena.Ordinal.of(i)) ?? b""),
+            _ => (),
+        }
+    }
+    "nothing"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let cases = std.sys.Fs.read_text("target/values/cases.txt")?.split("\0")
+    let wrong: u64 = 0
+    for i in 0..cases.len() / 2 {
+        let expected = cases[2 * i + 1]
+        let got = first_value(std.bytes.of_str(cases[2 * i])) catch { lava.Error { at, kind } => "$kind at $at" }
+        if got != expected {
+            wrong += 1
+            if wrong <= 20 {
+                std.sys.Stdio.write_out("WRONG ${cases[2 * i]}: got $got, expected $expected\n")?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("${cases.len() / 2} values, $wrong wrong\n")?
+    if wrong == 0 { 0 } else { 1 }
+}

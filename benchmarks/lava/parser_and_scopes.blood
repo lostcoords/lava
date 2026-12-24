@@ -1,0 +1,18 @@
+namespace lava.race.parser_and_scopes
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, lava.Error } {
+    let path = std.os.args()[0]
+    let source = std.sys.Fs.read(path)?
+    let line = lava.race.time(
+        "both",
+        { =>
+            let tree = lava.parse(source, lava.race.options_of(path))?
+            let scopes = lava.analyze(tree)?
+            let record = tree.module_record()
+            (move tree, move scopes, move record)
+        },
+        { found => found.1.references().len() },
+    )?
+    std.sys.Stdio.write_out(line)?
+    0
+}

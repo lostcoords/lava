@@ -1,0 +1,98 @@
+namespace lava
+
+priv fn error_of(source: str, goal: Goal) -> Option<Error> {
+    error_with(source, Options { goal })
+}
+
+priv fn error_with(source: str, options: Options, private_names: Option<[str]> = .None) -> Option<Error> {
+    let bytes = std.bytes.of_str(source)
+    (try parse(bytes, options, private_names)).err()
+}
+
+// What was expected is for the tests of messages.
+priv fn shown(error: Option<Error>) -> str {
+    let .Some(found) = error else { return "no error" }
+    let kind: Error.Kind = if found.kind is .Expected { .. } { .UnexpectedToken } else { found.kind }
+    "$kind at ${found.at}"
+}
+
+// Every case whose error is not the wanted one.
+priv fn wrong_errors(cases: [(str, u32, Error.Kind)]) -> str {
+    wrong_errors_in(cases, .Script)
+}
+
+priv fn wrong_errors_in(cases: [(str, u32, Error.Kind)], goal: Goal) -> str {
+    wrong_errors_with(cases, Options { goal })
+}
+
+priv fn wrong_errors_with(
+    cases: [(str, u32, Error.Kind)],
+    options: Options,
+    private_names: Option<[str]> = .None,
+) -> str {
+    let wrong: Vec<str> = if cases.len() == 0 { ["no cases"] } else { [] }
+    for (source, at, kind) in cases {
+        let got = shown(error_with(source, options, private_names))
+        let want = shown(.Some(Error { at, kind }))
+        if got != want { wrong.push("$source: got $got, want $want") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+// Every source that is refused. An empty list proves nothing, so it is refused too.
+priv fn refused_sources(sources: [str], goal: Goal) -> str {
+    refused_with(sources, Options { goal })
+}
+
+priv fn refused_with(sources: [str], options: Options, private_names: Option<[str]> = .None) -> str {
+    let wrong: Vec<str> = if sources.len() == 0 { ["no sources"] } else { [] }
+    for source in sources {
+        if error_with(source, options, private_names) is .Some(error) { wrong.push("$source: $error") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "an expression that the grammar refuses gives its error and where it is" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("a b", 2, .UnexpectedToken),
+        ("a +", 3, .UnexpectedToken),
+        ("(a", 2, .UnexpectedToken),
+        ("f(a b)", 4, .UnexpectedToken),
+        ("[a b]", 3, .UnexpectedToken),
+        ("a.1", 1, .UnexpectedToken),
+        ("a.", 2, .UnexpectedToken),
+        ("a ? b", 5, .UnexpectedToken),
+        ("a++.b", 3, .UnexpectedToken),
+        ("a++ ++", 4, .UnexpectedToken),
+        ("a++()", 3, .UnexpectedToken),
+        ("a\n++", 4, .UnexpectedToken),
+        ("new a?.b", 5, .UnexpectedToken),
+        ("case", 0, .UnexpectedToken),
+        ("a = in", 4, .UnexpectedToken),
+        ("(a, )", 5, .UnexpectedToken),
+        ("1 = a", 0, .InvalidTarget),
+        ("a + b = c", 0, .InvalidTarget),
+        ("a?.b = c", 0, .InvalidTarget),
+        ("(a, b) = c", 1, .InvalidTarget),
+        ("(a ? b : c) = d", 1, .InvalidTarget),
+        ("++1", 2, .InvalidTarget),
+        ("a?.b++", 0, .InvalidTarget),
+        ("- a++ = b", 0, .InvalidTarget),
+        ("-a ** b", 0, .UnaryBeforePower),
+        ("typeof a ** b", 0, .UnaryBeforePower),
+        ("a ?? b || c", 0, .MixedCoalesce),
+        ("a || b ?? c", 0, .MixedCoalesce),
+        ("a && b ?? c", 0, .MixedCoalesce),
+        ("a = () => { } || b", 14, .UnexpectedToken),
+        ("a ? b : () => { }.c", 17, .UnexpectedToken),
+        ("a = async () => { }()", 19, .UnexpectedToken),
+        ("a = b = c => { } ? d : e", 17, .UnexpectedToken),
+        ("a || b++.c", 8, .UnexpectedToken),
+        ("a - b++()", 7, .UnexpectedToken),
+        ("a > b++[c]", 7, .UnexpectedToken),
+        ("-a++`b`", 4, .UnexpectedToken),
+        ("a, b => { }.c", 11, .UnexpectedToken),
+        ("typeof a--.b", 10, .UnexpectedToken),
+    ]
+    assert wrong_errors(cases) == ""
+}

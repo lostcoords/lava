@@ -1,0 +1,41 @@
+namespace lava
+
+@derive(Copy)
+priv struct OpenLabel {
+    start: u32,
+    // Where its statement starts, past the labels between. A loop that starts there may be continued.
+    body: u32,
+    is_loop: bool = false,
+    is_used: bool = false,
+}
+
+priv struct Labels {
+    open: Vec<OpenLabel> = [],
+    // The first label of this function.
+    base: u64 = 0,
+}
+
+// https://tc39.es/ecma262/#sec-labelled-statements-static-semantics-early-errors
+priv fn open_label(mut labels: Labels, source: [u8], start: u32, body: u32) fails { Error } {
+    if find_label(labels, source, start)? is .Some(_) { fail Error { at: start, kind: .DuplicateLabel } }
+    for i in labels.base..labels.open.len() {
+        if labels.open[i].body == start { labels.open[i].body = body }
+    }
+    labels.open.push(OpenLabel { start, body })
+}
+
+@inline
+priv fn open_loop(mut labels: Labels, start: u32) {
+    for i in labels.base..labels.open.len() {
+        if labels.open[i].body == start { labels.open[i].is_loop = true }
+    }
+}
+
+priv fn find_label(labels: Labels, source: [u8], start: u32) -> Option<u64> fails { Error } {
+    let name = plain_word(source, start.to_u64())?
+    for i in labels.base..labels.open.len() {
+        let other = plain_word(source, labels.open[i].start.to_u64())?
+        if other.view_of() == name.view_of() { return .Some(i) }
+    }
+    .None
+}

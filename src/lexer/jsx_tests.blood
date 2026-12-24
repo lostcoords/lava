@@ -1,0 +1,47 @@
+namespace lava
+
+@derive(Copy)
+priv enum JsxStep { Text, Value }
+
+priv fn jsx_token(source: str, step: JsxStep) -> str {
+    let bytes = std.bytes.of_str(source)
+    let lexer = Lexer.new(bytes.view_of(), .Module)
+    try {
+        let token = match step {
+            .Text => lexer.next_jsx_text()?,
+            .Value => lexer.next_jsx_value()?,
+        }
+        "${token.start} ${token.end} ${token.kind.name()} ${token.needs_decoding} ${lexer.comments.len()}"
+    } catch { Error { at, kind } => "$kind at $at" }
+}
+
+test "JSX text ends at a tag or an expression" {
+    assert jsx_token("it's // a<", .Text) == "0 9 jsx_text false 0"
+    assert jsx_token(" \n {", .Text) == "0 3 jsx_text false 0"
+    assert jsx_token("a &lt; b{", .Text) == "0 8 jsx_text true 0"
+    assert jsx_token("a", .Text) == "0 1 jsx_text false 0"
+    assert jsx_token("<!-- a", .Text) == "0 1 < false 0"
+    assert jsx_token("{a", .Text) == "0 1 { false 0"
+    assert jsx_token("", .Text) == "0 0 end false 0"
+}
+
+test "a JSX attribute string has no escapes and may span lines" {
+    assert jsx_token("\"a\\\"", .Value) == "0 4 string_literal false 0"
+    assert jsx_token(" 'a\\'", .Value) == "1 5 string_literal false 0"
+    assert jsx_token("'a\n\"b'", .Value) == "0 6 string_literal false 0"
+    assert jsx_token("'&amp;'", .Value) == "0 7 string_literal true 0"
+    assert jsx_token("'a", .Value) == "Kind.UnterminatedString at 0"
+}
+
+test "a hyphen joins only a JSX name" {
+    let cases: [(str, u32); 6] = [("a-b=", 3), ("a--1-", 5), ("a - b", 1), ("a", 1), ("é-é.b", 5), ("if-x", 4)]
+    for (source, name_end) in cases {
+        let bytes = std.bytes.of_str(source)
+        let lexer = Lexer.new(bytes.view_of(), .Module)
+        let first = lexer.next()?
+        let name = lexer.rescan_jsx_name(first)
+        assert name.end == name_end
+        assert name.kind == .Identifier
+        assert lexer.next()?.start >= name_end
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "lava-parser",
+  "version": "0.1.0",
+  "description": "A fast parser for JavaScript, TypeScript and JSX",
+  "keywords": ["parser", "javascript", "typescript", "jsx", "ast", "estree", "scope", "wasm"],
+  "homepage": "https://lava.lostcoords.com",
+  "repository": { "type": "git", "url": "git+https://github.com/lostcoords/lava.git", "directory": "npm" },
+  "bugs": "https://github.com/lostcoords/lava/issues",
+  "type": "module",
+  "exports": { ".": { "types": "./src/index.d.ts", "node": "./src/index.js", "deno": "./src/index.js", "bun": "./src/index.js", "default": "./src/browser.js" }, "./lava.wasm": "./lava.wasm" },
+  "types": "./src/index.d.ts",
+  "files": ["src", "lava.wasm"],
+  "engines": { "node": ">=20.19" },
+  "license": "MIT"
+}

@@ -1,0 +1,233 @@
+namespace lava
+
+// A statement that starts with `type`, `declare` or another word that is a name too.
+priv fn parse_declaration_or_name(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    let start = word.start
+    step(mut parser)?
+    let kind = parser.token.kind
+    let is_same_line = !parser.token.after_line_break
+    match word.kind {
+        .Import => return parse_script_import(mut parser, start)?,
+        .Enum => return end_enum(mut parser, start, false)?,
+        .Global if kind == .LeftBrace => {
+            let name = push_node(mut parser.tree, word.start, word.end, .Name { has_escape: false })
+            return end_namespace(mut parser, start, name, .Global)?
+        },
+        .Type if is_same_line && can_name(parser, kind) => return end_type_alias(mut parser, start)?,
+        .Interface if is_same_line && can_name(parser, kind) => return end_interface(mut parser, start)?,
+        .Namespace | .Module if is_same_line && (can_name(parser, kind) || kind == .StringLiteral) =>
+            return parse_namespace(mut parser, start, if word.kind == .Module { .Module } else { .Namespace })?,
+        .Declare if is_same_line && starts_ambient(kind) => return parse_ambient(mut parser, start)?,
+        .Abstract if is_same_line && kind == .Class => {
+            let item = parse_class(mut parser, .Declaration)?
+            return finish(mut parser, start, .Modified { item, modifiers: TypeModifiers { is_abstract: true } })
+        },
+        _ => (),
+    }
+    let expression = parse_after_name(mut parser, word, .Sequence, .Nothing)?
+    end_expression(mut parser, start, expression)?
+}
+
+// `import a = b.c` needs no module. In front of `(` or `.` the word starts an expression.
+priv fn parse_script_import(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let word = parser.token
+    if can_name(parser, word.kind) && byte_after(parser, word.end)? == '=' {
+        step(mut parser)?
+        return end_import_equals(mut parser, start, word, false)?
+    }
+    let first = end_import_expression(mut parser, start)?
+    let expression = parse_operators(mut parser, .Sequence, .Nothing, start, first)?
+    end_expression(mut parser, start, expression)?
+}
+
+// A function that ended without a body.
+priv fn end_overload(
+    mut parser: Parser,
+    start: u32,
+    name: Option<NodeId>,
+    signature: NodeId,
+    form: FunctionForm,
+) -> NodeId fails { Error } {
+    let at = parser.tree.node(signature).end
+    if form == .Expression { fail Error { at, kind: .Expected { token: .LeftBrace } } }
+    let is_right = match parser.tree.node(signature).data {
+        .Signature { kind, .. } => kind == .Normal || (kind == .Async && !parser.is_ambient),
+        _ => false,
+    }
+    if !is_right { fail Error { at: start, kind: .ModifierOutOfPlace } }
+    finish(mut parser, start, .FunctionOverload { name, signature })
+}
+
+priv fn starts_ambient(kind: Token.Kind) -> bool {
+    kind is .Var | .Let | .Const | .Function | .Class | .Abstract | .Enum | .Interface | .Type | .Namespace | .Module
+        | .Global | .Async
+}
+
+// After `declare`.
+priv fn parse_ambient(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let was_ambient = parser.is_ambient
+    let outer = parser.context
+    parser.is_ambient = true
+    parser.context = Context {}
+    let item = parse_statement(mut parser)?
+    parser.is_ambient = was_ambient
+    parser.context = outer
+    if !is_declaration(parser.tree, item) {
+        fail Error { at: parser.tree.node(item).start, kind: .DeclarationNeeded }
+    }
+    // `declare abstract class` has both words in one node.
+    if parser.tree.node(item).data is .Modified { item: inner, modifiers } {
+        if modifiers.is_declare { fail Error { at: start, kind: .ModifierOutOfPlace } }
+        let both = TypeModifiers { is_declare: true, ..modifiers }
+        set_node_data(mut parser.tree, item, .Modified { item: inner, modifiers: both })
+        set_node_start(mut parser.tree, item, start)
+        return item
+    }
+    finish(mut parser, start, .Modified { item, modifiers: TypeModifiers { is_declare: true } })
+}
+
+priv fn is_declaration(tree: Tree, id: NodeId) -> bool {
+    match tree.node(id).data {
+        .FunctionDeclaration { .. } | .FunctionOverload { .. } | .ClassDeclaration { .. } | .Decorated { .. }
+        | .Modified { .. } | .Interface { .. } | .TypeAlias { .. } | .Enum { .. } | .Namespace { .. }
+        | .ImportEquals { .. } => true,
+        .Variables { kind, .. } => kind is .Var | .Let | .Const,
+        _ => false,
+    }
+}
+
+priv fn end_type_alias(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let name = parse_type_binding(mut parser)?
+    parser.declares = true
+    let parameters = parse_type_parameters(mut parser)?
+    expect(mut parser, .Assign)?
+    let type = if parser.token.kind == .Intrinsic && ends_intrinsic(parser)? {
+        leaf(mut parser, .KeywordType { keyword: .Intrinsic })?
+    } else {
+        parse_type(mut parser)?
+    }
+    end_statement(mut parser)?
+    finish(mut parser, start, .TypeAlias { name, parameters, type })
+}
+
+priv fn ends_intrinsic(parser: Parser) -> bool fails { Error } {
+    byte_after(parser, parser.token.end)? != '.'
+}
+
+priv fn end_interface(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let name = parse_type_binding(mut parser)?
+    parser.declares = true
+    let first = parser.token.start
+    let parameters = parse_type_parameters(mut parser)?
+    let from = parser.pending.len()
+    if eat(mut parser, .Extends)? { parse_parent_types(mut parser)? }
+    let head: Option<NodeId> = .None
+    if parameters is .Some(_) || parser.pending.len() > from {
+        let parents = close_list(mut parser.tree, mut parser.pending, from)
+        head = .Some(finish(mut parser, first, .InterfaceHead { parameters, parents }))
+    }
+    expect(mut parser, .LeftBrace)?
+    let members = parse_type_members(mut parser)?
+    finish(mut parser, start, .Interface { name, head, members })
+}
+
+// After `extends` of an interface or `implements`. They stay in `pending`.
+priv fn parse_parent_types(mut parser: Parser) fails { Error } {
+    loop {
+        // Any other word would start an expression.
+        if !can_name(parser, parser.token.kind) { fail unexpected(parser) }
+        let type = parse_named_type(mut parser)?
+        parser.pending.push(type)
+        if !eat(mut parser, .Comma)? { return }
+    }
+}
+
+// After the word `enum`.
+priv fn end_enum(mut parser: Parser, start: u32, is_const: bool) -> NodeId fails { Error } {
+    let name = parse_name(mut parser, .Binding)?
+    parser.declares = true
+    expect(mut parser, .LeftBrace)?
+    let from = parser.pending.len()
+    while parser.token.kind != .RightBrace {
+        let member = parse_enum_member(mut parser)?
+        parser.pending.push(member)
+        if parser.token.kind != .RightBrace { expect(mut parser, .Comma)? }
+    }
+    step(mut parser)?
+    let members = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .Enum { name, members, is_const })
+}
+
+// `const enum A { }` or a variable.
+priv fn parse_const(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    if parser.token.kind == .Enum {
+        step(mut parser)?
+        return end_enum(mut parser, start, true)?
+    }
+    end_variables(mut parser, start, .Const)?
+}
+
+priv fn parse_enum_member(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let kind = parser.token.kind
+    if kind is .NumberLiteral | .BigIntLiteral { fail unexpected(parser) }
+    let name = parse_key(mut parser)?
+    if kind == .LeftBracket {
+        let is_text = parser.tree.node(name).data is .String { .. } | .Template { .. }
+        if !is_text { fail Error { at: start, kind: .ComputedTypeKey } }
+        name = finish(mut parser, start, .ComputedKey { expression: name })
+    }
+    let value: Option<NodeId> = .None
+    if eat(mut parser, .Assign)? { value = .Some(parse_expression<Fresh>(mut parser, .Assignment)?) }
+    finish(mut parser, start, .EnumMember { name, value })
+}
+
+// After the word `namespace` or `module`.
+priv fn parse_namespace(mut parser: Parser, start: u32, kind: NamespaceKind) -> NodeId fails { Error } {
+    if parser.token.kind == .StringLiteral {
+        if kind != .Module { fail unexpected(parser) }
+        let name = parse_string(mut parser)?
+        if parser.token.kind != .LeftBrace {
+            end_statement(mut parser)?
+            return finish(mut parser, start, .Namespace { name, body: .None, kind })
+        }
+        return end_namespace(mut parser, start, name, kind)?
+    }
+    let first = parser.token.start
+    let binding = parse_name(mut parser, .Binding)?
+    let name = parse_qualified_name(mut parser, first, binding)?
+    parser.declares = true
+    end_namespace(mut parser, start, name, kind)?
+}
+
+priv fn end_namespace(mut parser: Parser, start: u32, name: NodeId, kind: NamespaceKind) -> NodeId fails { Error } {
+    let first = parser.token.start
+    expect(mut parser, .LeftBrace)?
+    let outer = parser.context
+    let base = parser.labels.base
+    let declares = parser.declares
+    let has_module_syntax = parser.tree.has_module_syntax
+    parser.context = Context { is_strict: outer.is_strict }
+    parser.labels.base = parser.labels.open.len()
+    let from = parser.pending.len()
+    if parser.recovers {
+        recover_items(mut parser, .Namespace)?
+    } else {
+        while parser.token.kind != .RightBrace {
+            let item = parse_module_item(mut parser)?
+            parser.pending.push(item)
+        }
+    }
+    parser.context = outer
+    parser.labels.base = base
+    parser.declares = declares
+    // What a namespace exports is not of the file.
+    parser.tree.has_module_syntax = has_module_syntax
+    step(mut parser)?
+    let list = close_list(mut parser.tree, mut parser.pending, from)
+    let body: Option<NodeId> = .Some(finish(mut parser, first, .ModuleBlock { body: list }))
+    finish(mut parser, start, .Namespace { name, body, kind })
+}

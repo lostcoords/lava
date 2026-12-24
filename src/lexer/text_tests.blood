@@ -1,0 +1,60 @@
+namespace lava
+
+// The value of each string, name and part of a template that has an escape or is one of the last two.
+priv fn texts_of(source: str, dialect: Dialect = .JavaScript) -> str fails { Error } {
+    let bytes = std.bytes.of_str(source)
+    let tree = parse(bytes, Options { dialect })?
+    let starts = [value.start for value in tree.texts.all]
+    for i in 1..starts.len() { assert starts[i - 1] < starts[i] }
+    let out: Vec<str> = []
+    for i in 0..tree.nodes().len() {
+        if tree.nodes()[i].data is .String { .. } | .TemplateElement { .. } | .Name { .. } | .PrivateName { .. }
+            | .Reference { .. } | .Binding { .. } | .Label { .. } | .TypeName { .. } {
+            out.push(std.text.from_utf8_lossy(tree.text(node_id(i)) ?? b""))
+        }
+    }
+    std.text.join(out, "|")
+}
+
+test "each text of a source has its own value" {
+    assert texts_of("a = 'b\\x63' + \"d\" + \\u0065f['\\u0067']")? == "a|bc|d|ef|g"
+    assert texts_of("a = `b\\n$${c}\\x64$${e}f$${g}\\u0068`")? == "a|b\n|c|d|e|f|g|h"
+    assert texts_of("a = `b$${`\\x63`}d\r\ne`")? == "a|b|c|d\ne"
+    assert texts_of("class A { #\\u0062; c() { this.#b } }")? == "A|b|c|b"
+    assert texts_of("\\u0061: while (b) break \\u0061")? == "a|b|a"
+}
+
+test "a part of a template with a wrong escape has no value" {
+    assert texts_of("a`\\x62\\u`; 'c\\x64'")? == "a||cd"
+    assert texts_of("a`\\1$${b}\\x63`")? == "a||b|c"
+}
+
+test "texts that were read twice are there once" {
+    // Each of them is a guess of the parser that turns out wrong.
+    assert texts_of("a = b ? (c, '\\x64') : e => '\\x66'", .TypeScript)? == "a|b|c|d|e|f"
+    assert texts_of("a = b ? (c, '\\x64', '\\x65', '\\x66') : g => '\\x68'", .TypeScript)? == "a|b|c|d|e|f|g|h"
+    assert texts_of("a < b['\\x63'] > (d); '\\x65'", .TypeScript)? == "a|b|c|d|e"
+    assert texts_of("type A = ('\\x62' | \\u0063)[]; let d: \\u0065", .TypeScript)? == "A|b|c|d|e"
+}
+
+test "the value of a number is that of its base" {
+    let cases: Vec<(str, f64)> = [
+        ("0", 0.0),
+        ("9", 9.0),
+        ("017", 15.0),
+        ("018", 18.0),
+        ("0.5", 0.5),
+        (".5", 0.5),
+        ("5.", 5.0),
+        ("1_000", 1000.0),
+        ("2.55e2", 255.0),
+        ("0xFf", 255.0),
+        ("0x1_0", 16.0),
+        ("0B1111", 15.0),
+        ("0O17", 15.0),
+        ("999999999999999", 999999999999999.0),
+        ("0x20000000000001", 9007199254740992.0),
+        ("0x10000000000000000", 18446744073709551616.0),
+    ]
+    for (text, value) in cases { assert number_value(std.bytes.of_str(text)).to_f64() == value }
+}

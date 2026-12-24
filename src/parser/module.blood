@@ -1,0 +1,200 @@
+namespace lava
+
+// https://tc39.es/ecma262/#prod-ModuleItem
+priv fn parse_module_item(mut parser: Parser) -> NodeId fails { Error } {
+    match parser.token.kind {
+        .Import => parse_import(mut parser)?,
+        .Export => parse_export(mut parser, parser.token.start, .None)?,
+        .At => parse_decorated_item(mut parser)?,
+        _ => parse_statement(mut parser)?,
+    }
+}
+
+// Decorators may stand before `export` too.
+priv fn parse_decorated_item(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let decorators = parse_decorators(mut parser)?
+    if parser.token.kind == .Export { return parse_export(mut parser, start, .Some(decorators))? }
+    end_decorated_class(mut parser, start, decorators, .Declaration)?
+}
+
+// At an `await`: in a module, one outside functions shows that the file must be a module.
+priv fn note_await(mut parser: Parser) {
+    if parser.goal is .Module && !parser.context.has_return { parser.tree.has_module_syntax = true }
+}
+
+// https://tc39.es/ecma262/#prod-ImportDeclaration
+priv fn parse_import(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    if parser.token.kind is .LeftParen | .Dot {
+        let first = end_import_expression(mut parser, start)?
+        let expression = parse_operators(mut parser, .Sequence, .Nothing, start, first)?
+        return end_expression(mut parser, start, expression)?
+    }
+    if parser.is_typescript {
+        if parse_typed_import(mut parser, start)? is .Some(import) { return import }
+    }
+    let from = parser.pending.len()
+    parser.tree.has_module_syntax = true
+    let phase: ImportPhase = .Evaluation
+    if parser.token.kind != .StringLiteral {
+        phase = parse_import_clause(mut parser)?
+        expect(mut parser, .From)?
+    }
+    let specifiers = close_list(mut parser.tree, mut parser.pending, from)
+    let source = parse_module_source(mut parser)?
+    end_statement(mut parser)?
+    finish(mut parser, start, .Import { specifiers, source, phase, is_type: false })
+}
+
+// Leaves the specifiers in `pending`.
+priv fn parse_import_clause(mut parser: Parser) -> ImportPhase fails { Error } {
+    let word = parser.token
+    let phase: ImportPhase = .Evaluation
+    if can_name(parser, word.kind) {
+        step(mut parser)?
+        phase = phase_of(parser, word)?
+        if phase == .Defer {
+            parse_import_namespace(mut parser)?
+            return phase
+        }
+        if phase == .Source {
+            word = parser.token
+            step(mut parser)?
+        }
+        let local = add_name(mut parser, word, .Binding)?
+        let specifier = push_node(mut parser.tree, word.start, word.end, .ImportDefault { local })
+        parser.pending.push(specifier)
+        if phase == .Source || !eat(mut parser, .Comma)? { return phase }
+    }
+    if parser.token.kind == .Star { parse_import_namespace(mut parser)? } else { parse_import_names(mut parser)? }
+    phase
+}
+
+// After the first word: `defer` and `source` are the name itself in `import defer from "a"`.
+priv fn phase_of(parser: Parser, word: Token) -> ImportPhase fails { Error } {
+    if word.kind == .Defer {
+        return if parser.token.kind == .Star { .Defer } else { .Evaluation }
+    }
+    if !is_text(parser.source, word, b"source") || !can_name(parser, parser.token.kind) { return .Evaluation }
+    let is_name = parser.token.kind == .From && byte_after(parser, parser.token.end)? != 'f'
+    if is_name { .Evaluation } else { .Source }
+}
+
+priv fn parse_import_namespace(mut parser: Parser) fails { Error } {
+    let start = parser.token.start
+    expect(mut parser, .Star)?
+    expect(mut parser, .As)?
+    let local = parse_name(mut parser, .Binding)?
+    let specifier = finish(mut parser, start, .ImportNamespace { local })
+    parser.pending.push(specifier)
+}
+
+priv fn parse_import_names(mut parser: Parser) fails { Error } {
+    expect(mut parser, .LeftBrace)?
+    while parser.token.kind != .RightBrace {
+        let specifier = parse_import_specifier(mut parser)?
+        parser.pending.push(specifier)
+        if parser.token.kind != .RightBrace { expect(mut parser, .Comma)? }
+    }
+    step(mut parser)?
+}
+
+priv fn parse_import_specifier(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    if word.kind == .Type && parser.is_typescript { return parse_typed_import_name(mut parser)? }
+    let can_be_local = can_name(parser, word.kind)
+    let imported = parse_export_name(mut parser)?
+    let local = if eat(mut parser, .As)? {
+        parse_name(mut parser, .Binding)?
+    } else if can_be_local {
+        add_name(mut parser, word, .Binding)?
+    } else {
+        fail unexpected(parser)
+    }
+    finish(mut parser, word.start, .ImportSpecifier { imported, local, is_type: false })
+}
+
+// https://tc39.es/ecma262/#prod-ModuleExportName
+priv fn parse_export_name(mut parser: Parser) -> NodeId fails { Error } {
+    if !at_export_name(parser) { fail unexpected(parser) }
+    let word = take_token(mut parser)?
+    add_export_name(mut parser, word)?
+}
+
+@inline
+priv fn at_export_name(parser: Parser) -> bool {
+    is_name(parser.token.kind) || parser.token.kind == .StringLiteral
+}
+
+priv fn take_token(mut parser: Parser) -> Token fails { Error } {
+    let token = parser.token
+    step(mut parser)?
+    token
+}
+
+priv fn add_export_name(mut parser: Parser, word: Token) -> NodeId fails { Error } {
+    let has_escape = word.needs_decoding
+    if word.kind != .StringLiteral {
+        return push_node(mut parser.tree, word.start, word.end, .Name { has_escape })
+    }
+    if word.is_restricted { need_sloppy(mut parser, word.start)? }
+    if has_escape && has_lone_surrogate(plain_string(parser.source, word).view_of()) {
+        fail Error { at: word.start, kind: .IllFormedName }
+    }
+    push_node(mut parser.tree, word.start, word.end, .String { has_escape })
+}
+
+// https://tc39.es/ecma262/#prod-AttributeKey: any string or word.
+priv fn parse_attribute_name(mut parser: Parser) -> NodeId fails { Error } {
+    if parser.token.kind == .StringLiteral { return parse_string(mut parser)? }
+    if !is_name(parser.token.kind) { fail unexpected(parser) }
+    leaf(mut parser, .Name { has_escape: parser.token.needs_decoding })?
+}
+
+// https://tc39.es/ecma262/#prod-FromClause and its WithClause
+priv fn parse_module_source(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    if parser.token.kind != .StringLiteral { fail expected(parser, .StringLiteral) }
+    let value = parse_string(mut parser)?
+    let from = parser.pending.len()
+    if eat(mut parser, .With)? { parse_attribute_list(mut parser)? }
+    let attributes = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .ModuleSource { value, attributes })
+}
+
+// They stay in `pending`.
+priv fn parse_attribute_list(mut parser: Parser) fails { Error } {
+    let from = parser.pending.len()
+    expect(mut parser, .LeftBrace)?
+    while parser.token.kind != .RightBrace {
+        let attribute = parse_import_attribute(mut parser)?
+        parser.pending.push(attribute)
+        if parser.token.kind != .RightBrace { expect(mut parser, .Comma)? }
+    }
+    check_attributes(parser, from)?
+    step(mut parser)?
+}
+
+// https://tc39.es/ecma262/#sec-withclausetoattributes and its early error: each key once.
+priv fn check_attributes(parser: Parser, from: u64) fails { Error } {
+    let keys: Set<Vec<u8>> = Set.new()
+    for id in parser.pending[from..] {
+        let .ImportAttribute { key, .. } = parser.tree.node(id).data else { continue }
+        let word = key_token(parser.tree.node(key))
+        let plain = plain_key(parser.source, word)?
+        if !keys.insert(std.bytes.Bytes.into_vec(move plain)) {
+            fail Error { at: word.start, kind: .DuplicateName }
+        }
+    }
+}
+
+priv fn parse_import_attribute(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let key = parse_attribute_name(mut parser)?
+    expect(mut parser, .Colon)?
+    if parser.token.kind != .StringLiteral { fail expected(parser, .StringLiteral) }
+    let value = parse_string(mut parser)?
+    finish(mut parser, start, .ImportAttribute { key, value })
+}

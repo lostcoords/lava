@@ -1,0 +1,111 @@
+namespace lava
+
+/// The error message in English, without the location. `source` must be the text that was parsed.
+pub fn Error.message(error: Error, source: [u8]) -> str {
+    let found = found_at(source, error.at.to_u64())
+    match error.kind {
+        .UnexpectedToken => "Unexpected $found",
+        .Expected { token } => "Expected ${name_of(token)}, found $found",
+        .InvalidCharacter => "Invalid character",
+        .InvalidEscape => "Invalid escape",
+        .InvalidNumber => "Invalid number",
+        .InvalidFlag => "A regular expression has each of the flags `dgimsuvy` at most once, and not both `u` and `v`",
+        .UnterminatedComment => "Comment without an end",
+        .UnterminatedRegExp => "Regular expression without an end",
+        .UnterminatedString => "String without an end",
+        .UnterminatedTemplate => "Template without an end",
+        .Pattern { fault } => pattern_message(fault),
+        .TooDeep => "Too many levels of nesting",
+
+        .InvalidTarget => "This can not be assigned to",
+        .MissingValue => "This declaration needs a value",
+        .MixedCoalesce => "`??` next to `||` or `&&` needs parentheses",
+        .UnaryBeforePower => "An operator before the left side of `**` needs parentheses",
+        .OpenDefault => "`=` after a name is only right in a pattern, use `:`",
+        .NestedDeclaration => "This declaration needs a block around it",
+        .ReservedName => "$found can not be a name here",
+        .LetAsName => "$found can not be a name in this declaration",
+        .SuspensionInParameters => "$found is not allowed in parameters",
+        .AwaitOutsideAsync => "`await` needs an async function or the top of a module",
+        .StrictMode => strict_message(found),
+        .DirectiveNeedsPlainParameters => "`\"use strict\"` needs plain names as parameters",
+
+        .DuplicateLabel => "The label $found is already in use",
+        .UndeclaredLabel => "There is no label $found here",
+        .ContinueWithoutLoop => "`continue` needs the label of a loop",
+        .OutsideLoop => {
+            let place = if found == "`break`" { "a loop or a `switch`" } else { "a loop" }
+            "$found is not in $place"
+        },
+        .ReturnOutsideFunction => "`return` is not in a function",
+        .NewTargetOutOfPlace => "`new.target` is not in a function",
+        .SuperOutOfPlace => "`super` is not allowed here",
+        .UsingOutOfPlace => "`using` is not allowed here",
+        .BodyOutOfPlace => "The parameters or the body of this function end too early",
+
+        .DuplicateProto => "An object can set `__proto__` only once",
+        .ArgumentsInClass => "`arguments` is not allowed in a class field or a static block",
+        .StaticPrototype => "A static member can not be called `prototype`",
+        .InvalidConstructor => "`constructor` must be a method, and the only one of its class",
+        .InvalidAccessor => "A getter has no parameter, and a setter has one that is not a rest",
+        .DecoratorOutOfPlace => "Only a class, a method and a field can have decorators",
+        .DuplicateName | .DuplicatePrivateName => "$found is already declared",
+        .DuplicateExport => "$found is exported twice",
+        .UndeclaredExport => "$found is exported but not declared",
+        .UndeclaredPrivateName => "No class around this declares $found",
+        .DeletedPrivateName => "A private name can not be deleted",
+
+        .NewImport => "`new` can not call `import`",
+        .ModuleOnly => "`import` and `export` need the top of a module",
+        .ImportMetaOutsideModule => "`import.meta` needs a module",
+        .IllFormedName => "This name has one half of a surrogate pair without the other",
+        .InvalidExport => "`export` needs a declaration or a list of names",
+        .ExportWithoutVariable => "Without `from`, only variables can be exported",
+
+        .UnclosedElement => "This element has no closing tag",
+        .WrongClosingTag => "This closing tag is not that of the last open element",
+
+        .BodyInAmbient => "A function that is only declared has no body",
+        .ComputedTypeKey => "A name in brackets must be a literal or a variable here",
+        .DeclarationNeeded => "`declare` needs a declaration",
+        .MarkOutOfPlace => "`!` or `?` is not allowed here",
+        .ModifierOutOfPlace => "A word such as `public` or `readonly` is repeated, too late or not allowed here",
+        .OptionalWithValue => "A parameter with a value can not have a `?`",
+        .RequiredAfterOptional => "This may not come after something with a `?`, unless it has one too",
+        .RestWithMark => "A rest can not have a `?`",
+        .TypeOnlyAlias => "`import type a =` needs `require`",
+    }
+}
+
+priv fn strict_message(found: str) -> str {
+    match found {
+        "number" => "A number that starts with `0` is not allowed in strict mode",
+        "string" => "An octal escape is not allowed in strict mode",
+        _ => "$found is not allowed like this in strict mode",
+    }
+}
+
+priv fn found_at(source: [u8], at: u64) -> str {
+    if at >= source.len() { return name_of(.End) }
+    let token = try { scan_token(source, at)? } catch { Error { .. } => return "character" }
+    if literal_name(token.kind) is .Some(name) { return name }
+    let text = std.text.from_utf8_slice(source[at..token.end.to_u64()]) catch {
+        std.Malformed { .. } => return "character",
+    }
+    "`$text`"
+}
+
+priv fn name_of(kind: Token.Kind) -> str {
+    if kind == .End { return "end of the source" }
+    literal_name(kind) ?? "`${kind.name()}`"
+}
+
+// Literals are named by what they are, as their text may be long.
+priv fn literal_name(kind: Token.Kind) -> Option<str> {
+    match kind {
+        .StringLiteral => .Some("string"),
+        .NumberLiteral | .BigIntLiteral => .Some("number"),
+        .TemplateLiteral | .TemplateHead => .Some("template"),
+        _ => .None,
+    }
+}

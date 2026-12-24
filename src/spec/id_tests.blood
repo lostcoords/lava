@@ -1,0 +1,25 @@
+namespace lava
+
+// https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
+test "identifier characters are those of Unicode 17" {
+    let starts: u64 = 0
+    let start_sum: u64 = 0
+    let parts: u64 = 0
+    let part_sum: u64 = 0
+    for i in 0..0x110000 {
+        let c: u32 = i.to_u32()
+        if is_id_start(c) {
+            starts += 1
+            start_sum += i
+        }
+        if is_id_part(c) {
+            parts += 1
+            part_sum += i
+        }
+    }
+    assert starts == 145916 + 2
+    assert start_sum == 16182530205 + 0x24 + 0x5F
+    assert parts == 149240 + 1
+    assert part_sum == 16541807077 + 0x24
+    assert is_id_part(0x200C) && is_id_part(0x200D)
+}

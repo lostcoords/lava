@@ -1,0 +1,69 @@
+namespace lava
+
+test "a function, object or pattern that the grammar refuses gives its error and where it is" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("function f() { } return", 17, .ReturnOutsideFunction),
+        ("return", 0, .ReturnOutsideFunction),
+        ("function () { }", 9, .UnexpectedToken),
+        ("function f { }", 11, .UnexpectedToken),
+        ("function f(a b) { }", 13, .UnexpectedToken),
+        ("function f(...a, b) { }", 15, .UnexpectedToken),
+        ("function f(1) { }", 11, .UnexpectedToken),
+        ("function f() { ", 15, .UnexpectedToken),
+        ("function f() a", 13, .UnexpectedToken),
+        ("(function* yield() { })", 11, .ReservedName),
+        ("async function f() { await }", 27, .UnexpectedToken),
+        ("function f() { await a }", 21, .AwaitOutsideAsync),
+        ("async function f() { () => await a }", 33, .UnexpectedToken),
+        ("function* f() { a + yield b }", 20, .UnexpectedToken),
+        ("function* f() { yield * }", 24, .UnexpectedToken),
+        ("async function f() { await a ** b }", 21, .UnaryBeforePower),
+        ("()", 2, .UnexpectedToken),
+        ("(...a)", 6, .UnexpectedToken),
+        ("(a, ...b)", 9, .UnexpectedToken),
+        ("a\n=> b", 2, .UnexpectedToken),
+        ("(a)\n=> b", 4, .UnexpectedToken),
+        ("a + b => c", 6, .UnexpectedToken),
+        ("(a, 1) => b", 4, .InvalidTarget),
+        ("(a.b) => c", 1, .InvalidTarget),
+        ("((a)) => b", 1, .InvalidTarget),
+        ("([a.b]) => c", 2, .InvalidTarget),
+        ("(a += 1) => b", 1, .InvalidTarget),
+        ("() => { } || a", 10, .UnexpectedToken),
+        ("a => { }.b", 8, .UnexpectedToken),
+        ("a => { } ? b : c", 9, .UnexpectedToken),
+        ("a + async b => c", 10, .UnexpectedToken),
+        ("async a b", 8, .UnexpectedToken),
+        ("async (a.b) => c", 7, .InvalidTarget),
+        ("({ a b })", 5, .UnexpectedToken),
+        ("({ a: })", 6, .UnexpectedToken),
+        ("({ if })", 6, .UnexpectedToken),
+        ("({ 'a' })", 7, .UnexpectedToken),
+        ("({ get a })", 9, .UnexpectedToken),
+        ("({ async\na() { } })", 9, .UnexpectedToken),
+        ("({ *a })", 6, .UnexpectedToken),
+        ("({ a = 1 })", 3, .OpenDefault),
+        ("({ a = 1 }).b", 3, .OpenDefault),
+        ("f({ a = 1 })", 4, .OpenDefault),
+        ("({ a: { b = 1 } })", 8, .OpenDefault),
+        ("[{ a = 1 }].b = c", 3, .OpenDefault),
+        ("[a + b] = c", 1, .InvalidTarget),
+        ("[...a, b] = c", 1, .InvalidTarget),
+        ("[...a = b] = c", 1, .InvalidTarget),
+        ("({ a() { } } = b)", 3, .InvalidTarget),
+        ("({ a: 1 } = b)", 6, .InvalidTarget),
+        ("({ a }) = b", 1, .InvalidTarget),
+        ("[([a])] = b", 2, .InvalidTarget),
+        ("[a] += b", 0, .InvalidTarget),
+        ("({ a }) => { } = b", 15, .UnexpectedToken),
+        ("[a]++", 0, .InvalidTarget),
+    ]
+    assert wrong_errors(cases) == ""
+}
+
+test "an async arrow leaves no reference to the name async" {
+    let source = std.bytes.of_str("async (a) => b")
+    let references = [node for node in parse(source, Options {})?.nodes() if node.data is .Reference { .. }]
+    assert references.len() == 1
+    assert !parse(source, Options {})?.nodes().any { node => node.data is .Hole }
+}

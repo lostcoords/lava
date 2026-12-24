@@ -1,0 +1,40 @@
+namespace lava
+
+test "a reference is read, written or both, and a label is used or not" {
+    let cases: Vec<(str, str)> = [
+        ("a", "read"),
+        ("a.b = 1", "read"),
+        ("a = 1", "write"),
+        ("(a) = 1", "write"),
+        ("a += 1", "read_write"),
+        ("a ||= 1", "read_write"),
+        ("a++", "read_write"),
+        ("--a", "read_write"),
+        ("[a] = 1", "write"),
+        ("[a = b] = 1", "write read"),
+        ("({ a, b: c, [d]: e = f, ...g } = 1)", "write write read write read write"),
+        ("for (a in b) ;", "write read"),
+        ("for ([a] of b) ;", "write read"),
+        ("[a]", "read"),
+        ("(a, b)", "read read"),
+        ("a: for (;;) break a", "used"),
+        ("a: for (;;) break", "unused"),
+        ("a: b: for (;;) continue b", "used unused"),
+    ]
+    let wrong: Vec<str> = []
+    for (source, want) in cases {
+        let bytes = std.bytes.of_str(source)
+        let tree = parse(bytes, Options {})?
+        let words: Vec<str> = []
+        for node in tree.nodes() {
+            match node.data {
+                .Reference { access, .. } => words.push(access.name()),
+                .Labeled { is_used, .. } => words.push(if is_used { "used" } else { "unused" }),
+                _ => (),
+            }
+        }
+        let got = std.text.join(words, " ")
+        if got != want { wrong.push("$source: got $got, want $want") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}

@@ -1,0 +1,300 @@
+namespace lava
+
+priv fn typed_error_of(source: str, dialect: Dialect = .TypeScript) -> Option<Error> {
+    error_with(source, Options { goal: .Module, dialect })
+}
+
+priv fn refused_types(sources: [str], dialect: Dialect = .TypeScript) -> str {
+    refused_with(sources, Options { goal: .Module, dialect })
+}
+
+test "what TypeScript refuses gives its error and where it is" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("a as T = b", 0, .InvalidTarget),
+        ("<T>a = b", 0, .InvalidTarget),
+        ("a satisfies T = b", 0, .InvalidTarget),
+        ("a as T++", 6, .UnexpectedToken),
+        ("<T>a ** b", 0, .UnaryBeforePower),
+        ("a?;", 2, .UnexpectedToken),
+        ("f(a?, b)", 3, .UnexpectedToken),
+        ("([a?]) => b", 4, .UnexpectedToken),
+        ("(a?)", 4, .UnexpectedToken),
+        ("(a: T)", 6, .UnexpectedToken),
+        ("(a, b: T).c", 9, .UnexpectedToken),
+        ("a<T>.b", 4, .UnexpectedToken),
+        ("a<T>?.b", 4, .UnexpectedToken),
+        ("(a? = b) => c", 1, .OptionalWithValue),
+        ("(a?, b) => c", 5, .RequiredAfterOptional),
+        ("function f(a?: T, b: U) { }", 18, .RequiredAfterOptional),
+        ("function f(...a?) { }", 15, .RestWithMark),
+        ("function f(a!: T) { }", 12, .UnexpectedToken),
+        ("let a!;", 4, .MarkOutOfPlace),
+        ("let a!: T = b", 4, .MarkOutOfPlace),
+        ("let a?: T", 5, .UnexpectedToken),
+        ("const a: T", 10, .MissingValue),
+        ("type A = B |", 12, .UnexpectedToken),
+        ("type A = B[const]", 11, .UnexpectedToken),
+        ("type A = [B?, C]", 14, .RequiredAfterOptional),
+        ("type A = [...a?: B]", 10, .RestWithMark),
+        ("type A = [var: B]", 10, .UnexpectedToken),
+        ("type A = [a: B, if?: C]", 16, .UnexpectedToken),
+        ("type A = B | C?", 14, .UnexpectedToken),
+        ("type A = [B | C?]", 15, .UnexpectedToken),
+        ("type A = B | () => C", 14, .UnexpectedToken),
+        ("type A = (a: B)", 15, .UnexpectedToken),
+        ("type A = infer B[]", 16, .UnexpectedToken),
+        ("type A = { [a + b]: C }", 12, .ComputedTypeKey),
+        ("type A = { [K in B]: C, }", 22, .UnexpectedToken),
+        ("type A = { get a?(): B }", 11, .MarkOutOfPlace),
+        ("type A = { readonly a(): B }", 11, .ModifierOutOfPlace),
+        ("type A<out in B> = C", 11, .ModifierOutOfPlace),
+        ("enum A { 1 }", 9, .UnexpectedToken),
+        ("enum A { [a] }", 9, .ComputedTypeKey),
+        ("import type a = b.c", 0, .TypeOnlyAlias),
+        ("import a == b", 9, .UnexpectedToken),
+        (r"export { type '\1' as a } from 'b'", 14, .StrictMode),
+        ("import type a, { b } from 'c'", 13, .UnexpectedToken),
+        ("declare a = 1", 8, .UnexpectedToken),
+        ("declare function f() { }", 21, .BodyInAmbient),
+        ("declare using a", 8, .UnexpectedToken),
+        ("if (a) declare let b", 7, .NestedDeclaration),
+        ("({ a(): T })", 9, .UnexpectedToken),
+        ("class A { static public a }", 17, .ModifierOutOfPlace),
+        ("class A { public private a }", 17, .ModifierOutOfPlace),
+        ("class A { readonly a() { } }", 10, .ModifierOutOfPlace),
+        ("class A { abstract a() { } }", 10, .ModifierOutOfPlace),
+        ("class A { static a!: T }", 17, .MarkOutOfPlace),
+        ("class A { a: T() { } }", 14, .UnexpectedToken),
+        ("class A { @a b(): T }", 13, .DecoratorOutOfPlace),
+        ("class A { #a(): T; #a() { } #a() { } }", 28, .DuplicatePrivateName),
+        ("class A { constructor(public { a }) { } }", 29, .UnexpectedToken),
+        ("class A extends B<C { }", 20, .UnexpectedToken),
+        ("a ? (b: T) => (c): U => d;", 25, .UnexpectedToken),
+        ("declare let a!: T", 12, .MarkOutOfPlace),
+        ("declare class A { a!: T }", 18, .MarkOutOfPlace),
+        ("class A { accessor a?: T }", 19, .MarkOutOfPlace),
+        ("class A { declare override a: T }", 18, .ModifierOutOfPlace),
+        ("class A { override declare a: T }", 19, .ModifierOutOfPlace),
+        ("declare type = 1", 8, .DeclarationNeeded),
+        ("class A { static abstract a: T }", 17, .ModifierOutOfPlace),
+        ("class A { override static a: T }", 19, .ModifierOutOfPlace),
+        ("class A { readonly accessor a: T }", 10, .ModifierOutOfPlace),
+        ("class A { constructor(abstract a: T) { } }", 22, .ModifierOutOfPlace),
+        ("for (let a!: T; ;) b", 9, .MarkOutOfPlace),
+        ("for (var a!: T of b) c", 9, .MarkOutOfPlace),
+        ("(...a: T, b) => c", 1, .InvalidTarget),
+        ("(...a: T,) => b", 1, .InvalidTarget),
+        ("async (...a: T, b: U) => c", 7, .InvalidTarget),
+        ("([a: b]) => c", 3, .UnexpectedToken),
+        ("(a): T => { b c }", 14, .UnexpectedToken),
+        ("a ? (b): T => { c d } : e", 18, .UnexpectedToken),
+        ("(a.b: T) => c", 4, .UnexpectedToken),
+    ]
+    assert wrong_errors_with(cases, Options { goal: .Module, dialect: .TypeScript }) == ""
+}
+
+test "JavaScript has no types" {
+    let sources: Vec<str> = [
+        "a as T", "a satisfies T", "a!", "<T>a", "f<T>()``", "(a: T) => b", "(a?) => b", "(a): T => b", "let a: T",
+        "let a!: T", "type A = B", "interface A { }", "declare let a", "namespace A { }", "abstract class A { }",
+        "function f(): T { }", "function f();", "function f(a?) { }", "function f<T>() { }", "class A<T> { }",
+        "class A { a: T }", "class A { a?; }", "class A { public a }", "class A { a(); }", "class A implements B { }",
+        "try { } catch (a: T) { }", "import type { a } from 'b'", "import a = b", "export type { a } from 'b'",
+        "export = a", "({ a<T>() { } })", "@a<T>() class A { }", "async <T>(a) => b", "import { type a } from 'b'",
+        "const enum A { }", "a ? : b", "a?.b!.c", "new A<B>",
+    ]
+    let wrong: Vec<str> = []
+    for source in sources {
+        if error_of(source, .Module) is .None { wrong.push(source.clone()) }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "a word of TypeScript is a name too" {
+    let words: Vec<str> = [
+        "type", "declare", "namespace", "module", "abstract", "global", "as", "satisfies", "is", "asserts", "infer",
+        "keyof", "readonly", "unique", "override", "out", "any", "string", "never", "object", "require", "intrinsic",
+    ]
+    let sources: Vec<str> = []
+    for word in words {
+        sources.push("let $word = 1; $word; $word.a; $word(); $word = $word; ($word) => $word; $word\n= 2; ({ $word })")
+        sources.push("class A { $word; $word() { } } interface B { $word: C; $word(): D } $word: for (;;) break $word")
+        let names_type = !(word is "any" | "string" | "never" | "object" | "keyof" | "readonly" | "unique" | "infer")
+        if names_type { sources.push("type $word = $word; let b: $word.c<$word>") }
+    }
+    assert refused_types(sources) == ""
+}
+
+test "a declaration file has no bodies and needs no values" {
+    let sources: Vec<str> = [
+        "export const a: T;",
+        "declare function f(a: T): U;",
+        "export default function f(): T;",
+        "declare class A { static prototype: B; a(); }",
+        "declare let await: T, yield: U;",
+        "export function f(...a: T[],): U;",
+        "declare module 'a';",
+        "declare class A { a(eval: T, yield: U): V; 010: W }",
+        "declare function f(arguments: T): U;",
+    ]
+    assert refused_types(sources, .Declarations) == ""
+    let error = typed_error_of("export function f() { }", .Declarations)
+    assert shown(error) == shown(.Some(Error { at: 20, kind: .BodyInAmbient }))
+}
+
+test "a guess that is taken back leaves nothing behind" {
+    // Its `await` is a name again after the head of an async arrow was tried.
+    let script = Options { goal: .Script, dialect: .TypeScript }
+    let scripts: Vec<str> = [
+        "async < T > (a as T); await;", "async < T > (a = [{ b = 1 }, await] = c)",
+        "async < T > (a = (b?: { [await]: c }) => d)", "(a = async < T > (b = await (c))) => d",
+        "class A { b = async < T > (c = class { #d; [await] = 1 }); #d }",
+        "async < T > (a = class { [class { #b; c = d.#b }] = 1; [await] = 1 })",
+        "async <T>(a = ({ b = 1, c: await } = d))", "async <T>(a = class { #b; c() { this.#b } [await] })",
+        // The wrong reading went on to what only sloppy code may have, and to an `await`.
+        "a ? (b) : c => [function () { 'use strict' }, 010]", "<T>(a = async (b) => c, d = await)",
+        "<T>(a = [{ __proto__: b, __proto__: c } = [d, {}]] = e)", std.text.repeat("a < (b + c);", 3000),
+    ]
+    assert refused_with(scripts, script) == ""
+    let wrong: Vec<(str, u32, Error.Kind)> = [
+        ("async <T>(a = class { [await] = 1 }); b.#c; 1 1", 40, .UndeclaredPrivateName),
+        ("async <T>(a = () => { function b() { } declare let c: { [() => d]: T } })", 57, .ComputedTypeKey),
+    ]
+    assert wrong_errors_with(wrong, script) == ""
+    let bytes = std.bytes.of_str("-a < b")
+    let ends = [node.end for node in parse(bytes, script)?.nodes() if node.data is .Unary { .. }]
+    assert ends == [2]
+    let sources: Vec<str> = [
+        "a ? <T>(b): U => c : d",
+        "a ? async <T>(b): U => c : d",
+        "a ? (b) : async (c) : d => e",
+        "a < (b) > (c < d) || e < f",
+        "class A { #a; b() { return c < { [this.#a]: d } } }",
+        "a: for (;;) { b < { [() => { c: for (;;) break c }]: d }; break a }",
+    ]
+    assert refused_types(sources) == ""
+}
+
+test "whether a file with types is a module" {
+    let cases: Vec<(str, bool)> = [
+        ("type A = B", false),
+        ("export type A = B", true),
+        ("import type { A } from 'a'", true),
+        ("import a = b.c", false),
+        ("import a = require('b')", true),
+        ("export = a", true),
+        ("namespace A { export let b }", false),
+        ("export { }", true),
+        ("a ? (b) : import.meta", true),
+        ("a < import('b') > (c)", false),
+    ]
+    let wrong: Vec<str> = []
+    for (source, want) in cases {
+        let tree = parse(std.bytes.of_str(source), Options { goal: .Module, dialect: .TypeScript })?
+        if tree.has_module_syntax != want { wrong.push(source.clone()) }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+// What opens a level, what is in the middle, and what closes a level.
+priv const NESTED_TYPES: [(str, str, str); 24] = [
+    ("<T>", "a", ""),
+    ("<T>(a = ", "b", ") => c"),
+    ("a<T>(", "b", ")"),
+    ("(a: { b: T } = ", "c", ") => d"),
+    ("a ? (b) : (", "c", ")"),
+    ("a ? (b) : c => (", "d", ")"),
+    ("a ? (b = ", "c", ") : d"),
+    ("async <T>(", "a", ")"),
+    ("(", "a", " as T)"),
+    ("(", "a", "!)"),
+    ("a < (", "b", ")"),
+    ("(class extends A<B> { a = ", "b", " })"),
+    ("namespace A { ", "", "}"),
+    ("abstract class A { a() { ", "", "} }"),
+    ("a = (b): T => ", "c", ""),
+    ("(a?: T, b = ", "c", ") => d"),
+    ("(class { constructor(private a = ", "b", ") { } })"),
+    ("(a, b?: T) => { ", "", "}"),
+    ("a?.b<T>(", "c", ")"),
+    ("new A<B>(", "c", ")"),
+    ("function f(this: T, a = ", "b", ") { }"),
+    ("enum A { a = (class { static { ", "", "} }) }"),
+    ("({ a<T>(b = ", "c", ") { } })"),
+    ("a as T || (", "b", ")"),
+]
+
+priv const NESTED_IN_TYPES: [(str, str, str); 19] = [
+    ("(", "A", ")"),
+    ("[", "A", "]"),
+    ("{ a: ", "B", " }"),
+    ("A<", "B", ">"),
+    ("(a: ", "A", ") => B"),
+    ("() => ", "A", ""),
+    ("new <T>(...a: ", "A", ") => B"),
+    ("keyof ", "A", ""),
+    ("A extends B ? C : ", "D", ""),
+    ("A extends (infer B extends ", "C", ") ? D : E"),
+    ("(infer A extends ", "B", " ? C : D)"),
+    ("{ [K in ", "A", "]: B }"),
+    ("`$${", "A", "}`"),
+    ("A[", "B", "]"),
+    ("{ a(b: ", "A", "): B }"),
+    ("<T extends ", "A", ">() => B"),
+    ("[a?: ", "A", "]"),
+    ("typeof a<", "A", ">"),
+    ("| (", "A", ")"),
+]
+
+priv fn typed_sources(depth: u64) -> Vec<str> {
+    let sources: Vec<str> = [nested(form, depth) for form in NESTED_TYPES]
+    for form in NESTED_IN_TYPES { sources.push("type A = ${nested(form, depth)}") }
+    sources
+}
+
+test "types that are nested too deep give an error" {
+    let wrong: Vec<str> = []
+    for source in typed_sources(20_000) {
+        if !is_too_deep(typed_error_of(source)) { wrong.push(source[0..40].clone()) }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "types may be nested 300 deep, and any number of times one after another" {
+    assert refused_types(typed_sources(300)) == ""
+    let many: Vec<str> = []
+    for form in NESTED_TYPES { many.push(std.text.repeat("${nested(form, 2)}\n;", 3000)) }
+    for form in NESTED_IN_TYPES { many.push(std.text.repeat("type A = ${nested(form, 2)}\n;", 3000)) }
+    assert refused_types(many) == ""
+}
+
+// After `extends` a conditional type is only free inside brackets, and those of parameters are none.
+test "a parameter in the bound of a conditional type has no conditional type" {
+    let refused: Vec<str> = ["(a: B)", "(a?: B)", "(...a: B)", "(this: B)", "new (a: B)", "({ a }: B)", "(c: D, a: B)"]
+    let accepted: Vec<str> = ["(a: [B])", "(a: () => B)", "(a: { b: B })", "{ a(b: B): C }", "{ (a: B): C }", "[B]"]
+    for (heads, is_right) in [(refused, false), (accepted, true)] {
+        for head in heads {
+            let bound = head.replace("B", "B extends C ? D : E")
+            let type = if bound.ends_with(")") { "$bound => F" } else { bound }
+            assert (typed_error_of("type A = G extends $type ? H : I") is .None) == is_right
+        }
+    }
+}
+
+test "a name with an escape keeps it before a colon" {
+    let sources: Vec<str> = [
+        "interface A { \\u0061: B }",
+        "interface A { a\\u0062?: B }",
+        "interface A { readonly \\u0061: B }",
+        "function f(\\u0061: B) { }",
+        "function f(a\\u0062?: B) { }",
+        "({ \\u0061: b })",
+    ]
+    for source in sources {
+        let escaped: u64 = 0
+        for node in parse(std.bytes.of_str(source), Options { dialect: .TypeScript })?.nodes() {
+            if node.data is .Name { has_escape: true } | .Binding { has_escape: true } { escaped += 1 }
+        }
+        assert escaped == 1
+    }
+}

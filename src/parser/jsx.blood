@@ -1,0 +1,210 @@
+namespace lava
+
+// What comes after an element. A child has text after it, which is not made of tokens.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum JsxPlace { Expression, Child }
+
+// https://react.github.io/jsx/#prod-JSXElement, at the `<`.
+priv fn parse_jsx_element(mut parser: Parser, place: JsxPlace) -> NodeId fails { Error } {
+    let start = parser.token.start
+    descend(mut parser)?
+    advance(mut parser)?
+    if parser.token.kind == .Greater {
+        let children = parse_jsx_children(mut parser, start)?
+        end_jsx_tag(mut parser, place)?
+        ascend(mut parser)
+        return finish(mut parser, start, .JsxFragment { children })
+    }
+    let name = parse_jsx_tag_name(mut parser)?
+    let opened = name
+    if parser.is_typescript && at_type_arguments(parser) {
+        let first = parser.tree.node(name).start
+        let types_start = parser.token.start
+        let arguments = parse_type_arguments(mut parser)?
+        opened = finish(mut parser, first, .Instantiation { expression: name, arguments, types_start })
+    }
+    let from = parser.pending.len()
+    while !(parser.token.kind is .Greater | .Slash) {
+        let attribute = parse_jsx_attribute(mut parser)?
+        parser.pending.push(attribute)
+    }
+    let attributes = close_list(mut parser.tree, mut parser.pending, from)
+    if parser.token.kind == .Slash {
+        if place == .Child && byte_at(parser.source, parser.token.end.to_u64()) == '>' {
+            // `/>` at once: most tags end so.
+            parser.token.end += 1
+            parser.lexer.at = parser.token.end.to_u64()
+            next_child(mut parser)?
+        } else {
+            advance(mut parser)?
+            end_jsx_tag(mut parser, place)?
+        }
+        ascend(mut parser)
+        let opening = finish(mut parser, start, .JsxOpening { name: opened, attributes, is_self_closing: true })
+        let children = push_run(mut parser.tree, [])
+        return finish(mut parser, start, .JsxElement { opening, children, closing: .None })
+    }
+    let end = parser.token.end
+    let data: Node.Data = .JsxOpening { name: opened, attributes, is_self_closing: false }
+    let opening = push_node(mut parser.tree, start, end, data)
+    let children = parse_jsx_children(mut parser, start)?
+    let at = parser.token.start
+    if parser.token.kind == .Greater { fail Error { at, kind: .WrongClosingTag } }
+    let closing = parse_jsx_tag_name(mut parser)?
+    if !is_same_tag(parser, name, closing) { fail Error { at, kind: .WrongClosingTag } }
+    end_jsx_tag(mut parser, place)?
+    ascend(mut parser)
+    finish(mut parser, start, .JsxElement { opening, children, closing: .Some(closing) })
+}
+
+// At the `>` that ends an element.
+priv fn end_jsx_tag(mut parser: Parser, place: JsxPlace) fails { Error } {
+    if parser.token.kind != .Greater { fail expected(parser, .Greater) }
+    if place == .Child { next_child(mut parser)? } else { advance(mut parser)? }
+}
+
+@inline(always)
+priv fn next_child(mut parser: Parser) fails { Error } {
+    parser.last_end = parser.token.end
+    parser.token = parser.lexer.next_jsx_text()?
+}
+
+// From the `>` of the opening tag, which starts at `start`, to past the `</`.
+priv fn parse_jsx_children(mut parser: Parser, start: u32) -> ListId fails { Error } {
+    let from = parser.pending.len()
+    next_child(mut parser)?
+    loop {
+        let child = match parser.token.kind {
+            .JsxText => {
+                let token = parser.token
+                next_child(mut parser)?
+                push_node(mut parser.tree, token.start, token.end, .JsxText { has_entity: token.needs_decoding })
+            },
+            .LeftBrace => parse_jsx_braces(mut parser, .Child)?,
+            .Less => {
+                if byte_at(parser.source, parser.token.end.to_u64()) == '/' { break }
+                parse_jsx_element(mut parser, .Child)?
+            },
+            _ => fail Error { at: start, kind: .UnclosedElement },
+        }
+        parser.pending.push(child)
+    }
+    // `</` is one mark: in `<//* a */>` a comment follows it.
+    skip_byte(mut parser.lexer)
+    advance(mut parser)?
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+// `{a}`, `{...a}` or `{}`. The last one is only right as a child.
+priv fn parse_jsx_braces(mut parser: Parser, place: JsxPlace) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let is_spread = place == .Child && eat(mut parser, .Ellipsis)?
+    let expression: Option<NodeId> = .None
+    if is_spread || place == .Expression || parser.token.kind != .RightBrace {
+        expression = .Some(parse_expression<Fresh>(mut parser, .Assignment)?)
+    }
+    if parser.token.kind != .RightBrace { fail expected(parser, .RightBrace) }
+    if place == .Child { next_child(mut parser)? } else { advance(mut parser)? }
+    if is_spread && expression is .Some(argument) {
+        return finish(mut parser, start, .JsxSpread { argument })
+    }
+    finish(mut parser, start, .JsxExpression { expression })
+}
+
+// https://react.github.io/jsx/#prod-JSXAttributes
+priv fn parse_jsx_attribute(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    if parser.token.kind == .LeftBrace {
+        advance(mut parser)?
+        expect(mut parser, .Ellipsis)?
+        let argument = parse_expression<Fresh>(mut parser, .Assignment)?
+        expect(mut parser, .RightBrace)?
+        return finish(mut parser, start, .JsxSpread { argument })
+    }
+    let first = parser.token
+    let is_plain = is_name(first.kind) && !first.needs_decoding
+    // Most attributes are `a="b"`.
+    if is_plain && next_joined_string(mut parser.lexer, mut parser.token)? {
+        let has_entity = parser.token.needs_decoding
+        let name = push_node(mut parser.tree, start, first.end, .JsxName)
+        let value = leaf(mut parser, .JsxString { has_entity })?
+        return finish(mut parser, start, .JsxAttribute { name, value: .Some(value) })
+    }
+    let word = read_jsx_name(mut parser)?
+    let name = push_node(mut parser.tree, word.start, word.end, .JsxName)
+    if parser.token.kind == .Colon { name = end_namespaced_name(mut parser, name)? }
+    if parser.token.kind != .Assign { return finish(mut parser, start, .JsxAttribute { name, value: .None }) }
+    parser.last_end = parser.token.end
+    parser.token = parser.lexer.next_jsx_value()?
+    let token = parser.token
+    let value = match token.kind {
+        .StringLiteral => leaf(mut parser, .JsxString { has_entity: token.needs_decoding })?,
+        .LeftBrace => parse_jsx_braces(mut parser, .Expression)?,
+        .Less => parse_jsx_element(mut parser, .Expression)?,
+        _ => fail unexpected(parser),
+    }
+    finish(mut parser, start, .JsxAttribute { name, value: .Some(value) })
+}
+
+// A word with its hyphens. The token after it is an ordinary one.
+@inline(always)
+priv fn read_jsx_name(mut parser: Parser) -> Token fails { Error } {
+    if !is_name(parser.token.kind) || parser.token.needs_decoding { fail unexpected(parser) }
+    let word = parser.lexer.rescan_jsx_name(parser.token)
+    parser.token = word
+    advance(mut parser)?
+    word
+}
+
+// At the `:`.
+priv fn end_namespaced_name(mut parser: Parser, prefix: NodeId) -> NodeId fails { Error } {
+    let start = parser.tree.node(prefix).start
+    advance(mut parser)?
+    let word = read_jsx_name(mut parser)?
+    let name = push_node(mut parser.tree, word.start, word.end, .JsxName)
+    finish(mut parser, start, .JsxNamespacedName { prefix, name })
+}
+
+// https://react.github.io/jsx/#prod-JSXElementName
+priv fn parse_jsx_tag_name(mut parser: Parser) -> NodeId fails { Error } {
+    let first = parser.token
+    let word = read_jsx_name(mut parser)?
+    if parser.token.kind == .Colon {
+        let prefix = push_node(mut parser.tree, word.start, word.end, .JsxName)
+        return end_namespaced_name(mut parser, prefix)?
+    }
+    let data = tag_data(parser, first, word.end != first.end)
+    let name = push_node(mut parser.tree, word.start, word.end, data)
+    while parser.token.kind == .Dot {
+        advance(mut parser)?
+        if !is_name(parser.token.kind) || parser.token.needs_decoding { fail unexpected(parser) }
+        let property = leaf(mut parser, .Name { has_escape: false })?
+        name = finish(mut parser, word.start, .Member { object: name, property, is_optional: false })
+    }
+    name
+}
+
+// Before a `.` the word is a variable, whatever its letters.
+@inline
+priv fn tag_data(parser: Parser, word: Token, has_hyphen: bool) -> Node.Data {
+    if word.kind == .This && !has_hyphen { return .This }
+    let first = parser.source[word.start.to_u64()]
+    let is_small = first >= 'a' && first <= 'z'
+    if has_hyphen || (is_small && parser.token.kind != .Dot) { return .JsxName }
+    .Reference { has_escape: false, is_eval_or_arguments: is_eval_or_arguments(word.kind), access: .Read }
+}
+
+// Space and comments may stand between the parts of a name, so the parts are compared.
+priv fn is_same_tag(parser: Parser, opening: NodeId, closing: NodeId) -> bool {
+    let (a, b) = (parser.tree.node(opening), parser.tree.node(closing))
+    match (a.data, b.data) {
+        (.Member { object: x, property: p, .. }, .Member { object: y, property: q, .. }) =>
+            is_same_tag(parser, p, q) && is_same_tag(parser, x, y),
+        (.JsxNamespacedName { prefix: x, name: p }, .JsxNamespacedName { prefix: y, name: q }) =>
+            is_same_tag(parser, x, y) && is_same_tag(parser, p, q),
+        (.Member { .. } | .JsxNamespacedName { .. }, _) | (_, .Member { .. } | .JsxNamespacedName { .. }) => false,
+        _ => parser.source[a.start.to_u64()..a.end.to_u64()] == parser.source[b.start.to_u64()..b.end.to_u64()],
+    }
+}

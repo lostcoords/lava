@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "tests", "benchmarks/lava", "examples", "capi"]
+    toolchain: "0.0.21"
+}

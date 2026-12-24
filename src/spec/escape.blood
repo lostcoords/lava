@@ -1,0 +1,48 @@
+namespace lava
+
+@derive(Copy)
+priv struct Escape {
+    value: u32,
+    len: u64,
+}
+
+// https://tc39.es/ecma262/#prod-UnicodeEscapeSequence
+priv fn unicode_escape(source: [u8], at: u64) -> Option<Escape> {
+    if at >= source.len() || source[at] != 'u' { return .None }
+    if at + 1 >= source.len() || source[at + 1] != '{' {
+        let value = hex_digits(source, at + 1, 4)?
+        return .Some(Escape { value, len: 5 })
+    }
+    let value: u32 = 0
+    let i = at + 2
+    while i < source.len() && std.text.is_ascii_hexdigit(source[i]) {
+        value = value * 16 + std.num.digit_value(source[i]).to_u32()
+        if value > 0x10FFFF { return .None }
+        i += 1
+    }
+    if i == at + 2 || i >= source.len() || source[i] != '}' { return .None }
+    .Some(Escape { value, len: i + 1 - at })
+}
+
+@inline(always)
+priv fn hex_digits(source: [u8], at: u64, count: u64) -> Option<u32> {
+    if at + count > source.len() { return .None }
+    let value: u32 = 0
+    for c in source[at..at + count] {
+        let digit = std.num.digit_value(c)
+        if digit >= 16 { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+// https://tc39.es/ecma262/#prod-LegacyOctalEscapeSequence, at its first digit: up to three, and at most 255.
+priv fn octal_escape(source: [u8], at: u64) -> Escape {
+    let value: u32 = 0
+    let len: u64 = 0
+    while len < 3 && value < 32 && std.num.digit_value(byte_at(source, at + len)) < 8 {
+        value = value * 8 + (source[at + len] - '0').to_u32()
+        len += 1
+    }
+    Escape { value, len }
+}

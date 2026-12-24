@@ -1,0 +1,328 @@
+namespace lava
+
+priv const TEMPLATE_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of("`\\$\r")
+priv const REGEXP_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of("/[]\\\n\r")
+    .union(std.bytes.ByteSet.range(0xE2, 0xE2))
+
+// https://tc39.es/ecma262/#prod-StringLiteral
+@inline(always)
+priv fn scan_string(source: [u8], start: u64) -> Scanned fails { Error } {
+    let quote = source[start]
+    let at = std.num.min(start + 1, source.len())
+    let needs_decoding = false
+    let is_restricted = false
+    loop {
+        // Escapes often stand side by side.
+        let end = if needs_decoding && byte_at(source, at) == '\\' { at } else { string_stop(source, at, quote) }
+        if end == source.len() { fail error_at(.UnterminatedString, start) }
+        if source[end] == quote {
+            return Scanned { end: (end + 1).to_u32(), kind: .StringLiteral, needs_decoding, is_restricted }
+        }
+        if source[end] != '\\' { fail error_at(.UnterminatedString, start) }
+        let .Some(len) = string_escape_len(source, end) else { fail error_at(.InvalidEscape, end) }
+        needs_decoding = true
+        is_restricted = is_restricted || is_legacy_escape(source, end)
+        at = std.num.min(end + len, source.len())
+    }
+}
+
+@inline(always)
+priv fn string_stop(source: [u8], from: u64, quote: u8) -> u64 {
+    let at = from
+    while source.len() - at >= 16 {
+        let bytes = std.simd.u8x16.load(source, at)
+        let is_stop = (bytes == quote) | (bytes == '\\') | (bytes == '\n') | (bytes == '\r')
+        let stops = is_stop.bitmask()
+        if stops != 0 { return at + stops.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < source.len() {
+        let c = source[at]
+        if c == quote || c == '\\' || c == '\n' || c == '\r' { break }
+        at += 1
+    }
+    at
+}
+
+// https://tc39.es/ecma262/#prod-EscapeSequence
+priv fn string_escape_len(source: [u8], at: u64) -> Option<u64> {
+    match byte_at(source, at + 1) {
+        'x' => {
+            let _ = hex_digits(source, at + 2, 2)?
+            .Some(4)
+        },
+        'u' => {
+            let escape = unicode_escape(source, at + 1)?
+            .Some(1 + escape.len)
+        },
+        _ => .Some(1 + std.num.max(line_break_len(source, at + 1), 1)),
+    }
+}
+
+// https://tc39.es/ecma262/#sec-static-semantics-sv, for rules that ask for the value of a string.
+// UTF-8, but a surrogate without its other half is written as three bytes too: https://wtf-8.codeberg.page/.
+priv fn plain_string(source: [u8], string: Token) -> std.bytes.Bytes {
+    let plain = std.bytes.Bytes.new()
+    push_string_value(source, string.start.to_u64() + 1, string.end.to_u64() - 1, mut plain)
+    plain
+}
+
+// Of a string, or of a part of a template, where each CR and CRLF is a LF:
+// https://tc39.es/ecma262/#sec-static-semantics-tv.
+priv fn push_string_value(source: [u8], from: u64, last: u64, mut plain: std.bytes.Bytes) {
+    let at = from
+    let high: Option<u32> = .None
+    while at < last {
+        if source[at] != '\\' && source[at] != '\r' {
+            let stop = std.bytes.find_byte2(source, at, last, '\\', '\r')
+            plain.push_bytes(source[at..stop])
+            high = .None
+            at = stop
+            continue
+        }
+        if source[at] == '\r' {
+            plain.push_byte('\n')
+            high = .None
+            at += line_break_len(source, at)
+            continue
+        }
+        let letter = letter_escape(source[at + 1])
+        if letter != 0 {
+            plain.push_byte(letter)
+            high = .None
+            at += 2
+            continue
+        }
+        let (value, len) = string_escape(source, at)
+        at += len
+        let .Some(unit) = value else { continue }
+        if high is .Some(first) && unit >= 0xDC00 && unit <= 0xDFFF {
+            plain.truncate(plain.len() - 3)
+            push_code_point(mut plain, std.utf16.surrogate_scalar(first.to_u16(), unit.to_u16()))
+            high = .None
+        } else {
+            push_code_point(mut plain, unit)
+            high = if unit >= 0xD800 && unit <= 0xDBFF { .Some(unit) } else { .None }
+        }
+    }
+}
+
+priv fn has_lone_surrogate(plain: [u8]) -> bool {
+    for i in 1..plain.len() {
+        if plain[i - 1] == 0xED && plain[i] >= 0xA0 { return true }
+    }
+    false
+}
+
+// The value of an escape of one letter or mark, or 0 for all others.
+@inline(always)
+priv fn letter_escape(c: u8) -> u8 {
+    match c {
+        'n' => 10,
+        '"' | '\'' | '\\' => c,
+        't' => 9,
+        'r' => 13,
+        'b' => 8,
+        'v' => 11,
+        'f' => 12,
+        _ => 0,
+    }
+}
+
+// The value and length of an escape that `letter_escape` does not know. The end of a line has no value.
+priv fn string_escape(source: [u8], at: u64) -> (Option<u32>, u64) {
+    let c = source[at + 1]
+    if unicode_escape(source, at + 1) is .Some(escape) { return (.Some(escape.value), 1 + escape.len) }
+    if c == 'x' { return (hex_digits(source, at + 2, 2), 4) }
+    let line_break = line_break_len(source, at + 1)
+    if line_break > 0 { return (.None, 1 + line_break) }
+    if c >= '0' && c <= '7' {
+        let escape = octal_escape(source, at + 1)
+        return (.Some(escape.value), 1 + escape.len)
+    }
+    let char = char_at(source, at + 1)
+    (.Some(char.c), 1 + char.len)
+}
+
+priv fn push_code_point(mut out: std.bytes.Bytes, c: u32) {
+    if c >= 0xD800 && c <= 0xDFFF {
+        out.push_byte(0xED)
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        let _ = out.push_scalar(c)
+    }
+}
+
+// https://tc39.es/ecma262/#prod-Template
+priv fn scan_template(source: [u8], start: u64) -> Scanned fails { Error } {
+    let is_first = source[start] == '`'
+    let at = start + 1
+    let needs_decoding = false
+    let is_restricted = false
+    loop {
+        let .Some(stop) = TEMPLATE_STOPS.find_first(source, at) else { fail error_at(.UnterminatedTemplate, start) }
+        match source[stop] {
+            '`' => {
+                let kind: Token.Kind = if is_first { .TemplateLiteral } else { .TemplateTail }
+                return Scanned { end: (stop + 1).to_u32(), kind, needs_decoding, is_restricted }
+            },
+            '$' => {
+                if byte_at(source, stop + 1) == '{' {
+                    let kind: Token.Kind = if is_first { .TemplateHead } else { .TemplateMiddle }
+                    return Scanned { end: (stop + 2).to_u32(), kind, needs_decoding, is_restricted }
+                }
+                at = stop + 1
+            },
+            '\\' => {
+                let len = template_escape_len(source, stop)
+                needs_decoding = true
+                is_restricted = is_restricted || len is .None
+                at = stop + (len ?? 2)
+            },
+            _ => {
+                needs_decoding = true
+                at = stop + 1
+            },
+        }
+    }
+}
+
+// https://tc39.es/ecma262/#prod-LegacyOctalEscapeSequence and #prod-NonOctalDecimalEscapeSequence
+priv fn is_legacy_escape(source: [u8], at: u64) -> bool {
+    let c = byte_at(source, at + 1)
+    let is_null = c == '0' && !std.text.is_ascii_digit(byte_at(source, at + 2))
+    std.text.is_ascii_digit(c) && !is_null
+}
+
+// https://tc39.es/ecma262/#prod-TemplateEscapeSequence
+priv fn template_escape_len(source: [u8], at: u64) -> Option<u64> {
+    if is_legacy_escape(source, at) { return .None }
+    string_escape_len(source, at)
+}
+
+// https://tc39.es/ecma262/#prod-RegularExpressionLiteral
+priv fn scan_regexp(source: [u8], start: u64) -> Scanned fails { Error } {
+    let at = start + 1
+    let in_class = false
+    loop {
+        let .Some(stop) = REGEXP_STOPS.find_first(source, at) else { fail error_at(.UnterminatedRegExp, start) }
+        if line_break_len(source, stop) > 0 { fail error_at(.UnterminatedRegExp, start) }
+        at = stop + 1
+        match source[stop] {
+            '/' => if !in_class { break },
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '\\' => {
+                if line_break_len(source, at) > 0 { fail error_at(.UnterminatedRegExp, start) }
+                at += 1
+            },
+            _ => {},
+        }
+    }
+    while at < source.len() {
+        let c = char_at(source, at)
+        if !is_id_part(c.c) { break }
+        at += c.len
+    }
+    Scanned { end: at.to_u32(), kind: .RegExpLiteral }
+}
+
+priv const NUMBER_BYTES: std.bytes.ByteSet = WORD_BYTES.union(std.bytes.ByteSet.of(b".\\"))
+
+// https://tc39.es/ecma262/#sec-literals-numeric-literals
+@inline(always)
+priv fn scan_number(source: [u8], start: u64) -> Scanned fails { Error } {
+    let end = start
+    while std.text.is_ascii_digit(byte_at(source, end)) { end += 1 }
+    let is_plain = end == start + 1 || (end > start && source[start] != '0')
+    if is_plain && byte_at(source, end) < 0x80 && !NUMBER_BYTES.contains(byte_at(source, end)) {
+        return Scanned { end: end.to_u32(), kind: .NumberLiteral }
+    }
+    if source[start] == '0' && byte_at(source, start + 1) | 0x20 == 'x' { return scan_hex(source, start)? }
+    scan_rare_number(source, start)?
+}
+
+@inline
+priv fn scan_hex(source: [u8], start: u64) -> Scanned fails { Error } {
+    let end = start + 2
+    while std.num.digit_value(byte_at(source, end)) < 16 { end += 1 }
+    let next = byte_at(source, end)
+    if end > start + 2 && next < 0x80 && !NUMBER_BYTES.contains(next) {
+        return Scanned { end: end.to_u32(), kind: .NumberLiteral }
+    }
+    scan_rare_number(source, start)?
+}
+
+@cold
+priv fn scan_rare_number(source: [u8], start: u64) -> Scanned fails { Error } {
+    // https://tc39.es/ecma262/#prod-LegacyOctalIntegerLiteral
+    let is_restricted = source[start] == '0' && std.text.is_ascii_digit(byte_at(source, start + 1))
+    Scanned { is_restricted, ..scan_number_parts(source, start)? }
+}
+
+priv fn scan_number_parts(source: [u8], start: u64) -> Scanned fails { Error } {
+    let at = start
+    if source[start] == '0' && radix_of(byte_at(source, start + 1)) is .Some(radix) {
+        at = scan_digits(source, start + 2, radix)?
+        if at == start + 2 { fail error_at(.InvalidNumber, start) }
+        if byte_at(source, at) == 'n' { return finish_number(source, start, at + 1, .BigIntLiteral)? }
+        return finish_number(source, start, at, .NumberLiteral)?
+    }
+    if source[start] == '0' && std.text.is_ascii_digit(byte_at(source, start + 1)) {
+        let is_octal = true
+        while std.text.is_ascii_digit(byte_at(source, at)) {
+            is_octal = is_octal && source[at] < '8'
+            at += 1
+        }
+        if is_octal { return finish_number(source, start, at, .NumberLiteral)? }
+    } else {
+        at = scan_digits(source, start, 10)?
+        if source[start] == '0' && at > start + 1 { fail error_at(.InvalidNumber, start) }
+        if byte_at(source, at) == 'n' && at > start {
+            return finish_number(source, start, at + 1, .BigIntLiteral)?
+        }
+    }
+    if byte_at(source, at) == '.' { at = scan_digits(source, at + 1, 10)? }
+    if byte_at(source, at) | 0x20 == 'e' {
+        at += 1
+        if byte_at(source, at) == '+' || byte_at(source, at) == '-' { at += 1 }
+        let digits = at
+        at = scan_digits(source, digits, 10)?
+        if at == digits { fail error_at(.InvalidNumber, start) }
+    }
+    finish_number(source, start, at, .NumberLiteral)?
+}
+
+priv fn radix_of(c: u8) -> Option<u8> {
+    match c | 0x20 {
+        'x' => .Some(16),
+        'o' => .Some(8),
+        'b' => .Some(2),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn scan_digits(source: [u8], from: u64, radix: u8) -> u64 fails { Error } {
+    let at = from
+    while at < source.len() {
+        if source[at] == '_' && at > from {
+            let next = std.num.digit_value(byte_at(source, at + 1))
+            if next >= radix { fail error_at(.InvalidNumber, at) }
+        } else if std.num.digit_value(source[at]) >= radix {
+            break
+        }
+        at += 1
+    }
+    at
+}
+
+@inline
+priv fn finish_number(source: [u8], start: u64, end: u64, kind: Token.Kind) -> Scanned fails { Error } {
+    let c = byte_at(source, end)
+    if WORD_BYTES.contains(c) || c == '\\' || (c >= 0x80 && is_id_start(char_at(source, end).c)) {
+        fail error_at(.InvalidNumber, start)
+    }
+    Scanned { end: end.to_u32(), kind }
+}

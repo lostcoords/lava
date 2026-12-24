@@ -1,0 +1,143 @@
+namespace lava
+
+// https://tc39.es/ecma262/#sec-__proto__-property-names-in-object-initializers
+test "an object sets __proto__ once, a pattern may read it twice" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("({ __proto__: a, __proto__: b })", 17, .DuplicateProto),
+        ("({ __proto__: a, '__proto__': b })", 17, .DuplicateProto),
+        (r"({ '__pr\x6fto__': a, b, __prot\u006f__: c })", 25, .DuplicateProto),
+        ("({ __proto__: { __proto__: a, __proto__: b } })", 30, .DuplicateProto),
+        ("[{ __proto__: a, __proto__: b }.c] = d", 17, .DuplicateProto),
+        ("({ a: { __proto__: b, __proto__: c }.d } = e)", 22, .DuplicateProto),
+        ("({ a = { __proto__: b, __proto__: c } } = d)", 23, .DuplicateProto),
+        ("({ __proto__: a, __proto__: b, __proto__: c })", 17, .DuplicateProto),
+        (r"({ __proto__: a, \u005f_proto__: b })", 17, .DuplicateProto),
+        ("(a, { __proto__: b, __proto__: c })", 20, .DuplicateProto),
+    ]
+    assert wrong_errors(cases) == ""
+    let sources: Vec<str> = [
+        "({ __proto__: a, __proto__: b } = c)",
+        "({ __proto__: a, __proto__: b }) => c",
+        "[{ __proto__: a, __proto__: b }] = c",
+        "for ({ __proto__: a, __proto__: b } of c) d",
+        "async ({ __proto__: a, __proto__: b }) => c",
+        "({ __proto__: a, __proto__ })",
+        "({ __proto__: a, ['__proto__']: b })",
+        "({ __proto__: a, __proto__() { } })",
+        "({ __proto__: a, get __proto__() { } })",
+        "({ __proto__: { __proto__: a } })",
+        "({ __proto__: a }, { __proto__: b })",
+        "({ __proto__: a, __proto: b, proto__: c, '_': d })",
+        "({ __proto__, __proto__ })",
+        "({ __proto__: { __proto__: a }, __proto__ })",
+        "({ __proto__: { __proto__: a }, ['__proto__']: b })",
+        "let { __proto__: a, __proto__: b } = c",
+    ]
+    assert refused_sources(sources, .Script) == ""
+}
+
+// https://tc39.es/ecma262/#sec-let-and-const-declarations-static-semantics-early-errors
+test "let and const can not declare let" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("let let", 4, .LetAsName),
+        ("let\nlet = a", 4, .LetAsName),
+        ("const let = a", 6, .LetAsName),
+        ("let a, let", 7, .LetAsName),
+        ("let [let] = a", 5, .LetAsName),
+        ("const { a: [let] } = b", 12, .LetAsName),
+        ("let { let } = a", 6, .LetAsName),
+        ("let { let = 1 } = a", 6, .LetAsName),
+        ("let [...let] = a", 8, .LetAsName),
+        ("let { ...let } = a", 9, .LetAsName),
+        (r"let l\u0065t", 4, .LetAsName),
+        ("for (let let of a) b", 9, .LetAsName),
+        ("for (const let in a) b", 11, .LetAsName),
+        ("for (let let; ;) a", 9, .LetAsName),
+        ("{ using let = a }", 8, .LetAsName),
+        ("let a = () => { let let }", 20, .LetAsName),
+        ("let a = () => { }, let", 19, .LetAsName),
+    ]
+    assert wrong_errors(cases) == ""
+    let sources: Vec<str> = [
+        "var let",
+        "var [let] = a",
+        "let a = let",
+        "let [a = let] = b",
+        "let a = function (let) { }",
+        "let a = (let) => 1",
+        "let a = let => 1",
+        "let a = async let => 1",
+        "let a = function let() { }",
+        "let a = () => { var let }",
+        "let { let: a } = b",
+        "let a = { b(let) { } }",
+        "let a; var let",
+        "let a; try { } catch (let) { }",
+        "for (let a of b) var let",
+        "for (let a = let; ;) b",
+        "function let() { }",
+        "try { } catch (let) { }",
+        "let { a = function (let) { } } = b",
+        "let a = { let }",
+    ]
+    assert refused_sources(sources, .Script) == ""
+}
+
+// https://tc39.es/ecma262/#sec-module-semantics-static-semantics-early-errors, IsStringWellFormedUnicode
+test "a name of a module has no half of a surrogate pair" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        (r"export { a as '\ud83d' }", 14, .IllFormedName),
+        (r"export * as '\udc00' from 'a'", 12, .IllFormedName),
+        (r"export { '\ud83da' } from 'b'", 9, .IllFormedName),
+        (r"import { 'a\ude00' as b } from 'c'", 9, .IllFormedName),
+        (r"export { a as '\ude00\ud83d' } from 'b'", 14, .IllFormedName),
+    ]
+    assert wrong_errors_in(cases, .Module) == ""
+    let sources: Vec<str> = [
+        r"export { a as '\ud83d\ude00' }",
+        r"import { '\u{1f600}' as b } from 'c'",
+        "export * as '\u{d7ff}\u{e000}' from 'a'",
+        r"export { a as '\ue800\uee80' }",
+        r"export { a as '\ud7ff\ue000' }",
+        r"import a from '\ud83d'",
+        r"import a from 'b' with { '\ud83d': '\ud83d' }",
+    ]
+    assert refused_sources(sources, .Module) == ""
+}
+
+// https://tc39.es/ecma262/#sec-regular-expressions-static-semantics-early-errors, IsValidRegularExpressionLiteral
+test "a RegExp has each flag once, and not both u and v" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("/a/a", 3, .InvalidFlag),
+        ("/a/gg", 4, .InvalidFlag),
+        ("/a/gimg", 6, .InvalidFlag),
+        ("/a/uv", 4, .InvalidFlag),
+        ("/a/vu", 4, .InvalidFlag),
+        ("/a/G", 3, .InvalidFlag),
+        ("/a/gé", 4, .InvalidFlag),
+        ("/a/g$", 4, .InvalidFlag),
+        ("/a/1", 3, .InvalidFlag),
+        ("/a/_", 3, .InvalidFlag),
+        ("/[/]/ga", 6, .InvalidFlag),
+        ("/=a/x", 4, .InvalidFlag),
+        (r"/a/\u0067", 3, .InvalidFlag),
+    ]
+    assert wrong_errors(cases) == ""
+    let sources: Vec<str> = ["/a/", "/a/dgimsuy", "/a/yvsmigd", "/a/g.b", "/a/g in b", "/a/\ng", "/=a/g", "/é/u"]
+    assert refused_sources(sources, .Script) == ""
+}
+
+test "a private name belongs to the nearest class that declares it" {
+    let accepted: Vec<str> = [
+        "class A { #a; b() { class C { #a; d = e.#a } f.#a } }",
+        "class A { b() { class C { d = e.#a } } #a }",
+        "class A { #a; b() { class C { #d; e = f.#a; g = h.#d } i.#a } }",
+    ]
+    assert refused_sources(accepted, .Script) == ""
+    let refused: Vec<(str, u32, Error.Kind)> = [
+        ("class A { b() { class C { #a } d.#a } }", 33, .UndeclaredPrivateName),
+        ("class A { #b; c = class extends d.#a { #a } }", 34, .UndeclaredPrivateName),
+        ("class A { b = c.#d; e = f.#a; #a }", 16, .UndeclaredPrivateName),
+    ]
+    assert wrong_errors(refused) == ""
+}

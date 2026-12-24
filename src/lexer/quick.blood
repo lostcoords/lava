@@ -1,0 +1,266 @@
+// Kernel: read_quick finds the starts of the tokens of 64 bytes at once with SIMD, as a branch per token mispredicts.
+// Reference: src/lexer/quick_tests.blood#lex_by_scans
+// Test: src/lexer/quick_tests.blood#blocks give the tokens of the plain scans
+
+namespace lava
+
+//     source   if (ab)     lowest bit first
+//     word     11..11.
+//     space    ..1....
+//     stops    1.111.1     no word continues here
+//     starts   1..11.1     stops without space
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum Start.Kind { Trivia, Scan, Digit, SymbolIfAlone, Symbol, Word }
+
+@align(4)
+@derive(Copy)
+priv struct Start {
+    kind: Start.Kind = .Trivia,
+    // A quick token needs a `rank` above the `joins` of the next byte. `<=` of a derived `Ord` was a call here.
+    rank: u8 = 0,
+    joins: u8 = 1,
+    symbol: Token.Kind = .End,
+}
+
+priv const STARTS: [Start; 256] = build_starts()
+
+priv fn build_starts() -> [Start; 256] {
+    let starts = [Start {}; 256]
+    for i in 0..256 {
+        starts[i].kind = match BYTE_CLASSES[i] {
+            .Word => if i == '\\' { .Scan } else { .Word },
+            .Lone => .Symbol,
+            .Operator | .Slash | .HtmlComment | .Dot => .SymbolIfAlone,
+            .Digit => .Digit,
+            .Quote | .Backtick | .Hash => .Scan,
+            .Space | .LineBreak | .NonAscii | .Unknown => .Trivia,
+        }
+        starts[i].rank = match starts[i].kind {
+            .Trivia => 0,
+            .Scan => 1,
+            .Digit => 2,
+            .SymbolIfAlone => 3,
+            .Symbol => 4,
+            .Word => 5,
+        }
+        if i < 128 { starts[i].symbol = LONE_KINDS[i] }
+        if starts[i].kind is .Digit { starts[i].symbol = .NumberLiteral }
+        if BYTE_CLASSES[i] is .Word | .NonAscii { starts[i].joins = 2 }
+    }
+    for kind in Token.Kind.values() {
+        let name = kind.name()
+        if name.len() > 1 && !WORD_BYTES.contains(name.byte(0)) { starts[name.byte(1).to_u64()].joins = 3 }
+    }
+    for c in b"/*!0123456789" { starts[c.to_u64()].joins = 3 }
+    starts
+}
+
+priv const BLOCK: u64 = 64
+priv const MARGIN: u64 = 3 * BLOCK
+
+@derive(Copy)
+priv struct Bits {
+    word: u64 = 0,
+    space: u64 = 0,
+    line_break: u64 = 0,
+}
+
+// `after`: starts that follow a line break. `line_carry`: the block ends in space with a line break.
+priv struct Blocks {
+    starts: u64 = 0,
+    stops: u64 = 0,
+    after: u64 = 0,
+    stops_ahead: u64 = 0,
+    start: u64 = 0,
+    ahead: Bits = Bits {},
+    line_carry: u64 = 0,
+}
+
+// What a byte is, by two lookups: a bit is set for both its low and its high half only when it is of that kind.
+priv const WORD: u8 = 0x1F
+priv const SPACE: u8 = 0xE0
+priv const LINE_BREAK: u8 = 0x40
+priv const LOW_HALVES: [u8; 64] = build_halves({ i, other => half_bit(other * 16 + i) })
+priv const HIGH_HALVES: [u8; 64] = build_halves({ i, other => half_bit(i * 16 + other) })
+
+// Each bit is a rectangle: all its low halves go with all its high halves.
+priv fn half_bit(c: u64) -> u8 {
+    let (high, low) = (c / 16, c % 16)
+    match c {
+        '$' => 0x01,
+        '_' => 0x02,
+        '\n' | '\r' => 0x40,
+        '\t' | 0x0B | 0x0C => 0x80,
+        ' ' => 0x20,
+        _ if high == 3 && low <= 9 => 0x04,
+        _ if (high == 4 || high == 6) && low >= 1 => 0x08,
+        _ if (high == 5 || high == 7) && low <= 10 => 0x10,
+        _ => 0,
+    }
+}
+
+// The lookup reads 16 bytes of the table for each 16 bytes, so it is there four times.
+priv fn build_halves(bit_of: (u64, u64) -> u8) -> [u8; 64] {
+    let bits = [0u8; 64]
+    for i in 0..64 {
+        for other in 0..16 { bits[i] |= bit_of(i % 16, other) }
+    }
+    bits
+}
+
+@inline(always)
+priv fn bits_of(source: [u8], at: u64) -> Bits {
+    let bytes = std.simd.u8x64.load(source, at)
+    let low = std.simd.u8x64.swizzle(std.simd.u8x64.from_array(LOW_HALVES), bytes & std.simd.u8x64.splat(0x0F))
+    let high = std.simd.u8x64.swizzle(std.simd.u8x64.from_array(HIGH_HALVES), bytes >> 4)
+    let kinds = low & high
+    Bits { word: has_any(kinds, WORD), space: has_any(kinds, SPACE), line_break: has_any(kinds, LINE_BREAK) }
+}
+
+@inline(always)
+priv fn has_any(kinds: simd<u8, 64>, bits: u8) -> u64 {
+    ((kinds & std.simd.u8x64.splat(bits)) != std.simd.u8x64.splat(0)).bitmask()
+}
+
+@inline(always)
+priv fn stops_of(word: u64, word_before: u64) -> u64 {
+    ~(word & ((word << 1) | (word_before >> (BLOCK - 1))))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_block(mut blocks: Blocks, source: [u8], start: u64, bits: Bits, stops: u64) {
+    // Carries from a line break through the space to the next start: 0b0111 + 0b0010 = 0b1001.
+    let broken = bits.space + bits.line_break
+    let carried = broken + blocks.line_carry
+    blocks.line_carry = if broken < bits.space || carried < broken { 1 } else { 0 }
+    blocks.start = start
+    blocks.stops = stops
+    blocks.starts = stops & ~bits.space
+    blocks.after = carried & ~bits.space
+    blocks.ahead = bits_of(source, start + BLOCK)
+    blocks.stops_ahead = stops_of(blocks.ahead.word, bits.word)
+}
+
+@inline(never)
+priv fn next_block(mut blocks: Blocks, source: [u8]) -> bool {
+    while blocks.starts == 0 {
+        let start = blocks.start + BLOCK
+        if start + MARGIN > source.len() { return false }
+        let bits = blocks.ahead
+        let stops = blocks.stops_ahead
+        load_block(mut blocks, source, start, bits, stops)
+    }
+    true
+}
+
+// The byte before `at` must not be space, or `after` can be wrong for the next token.
+@inline(always)
+priv fn seek(mut blocks: Blocks, source: [u8], at: u64) {
+    if at - at % BLOCK != blocks.start { seek_block(mut blocks, source, at - at % BLOCK) }
+    blocks.starts &= std.u64.MAX << (at % BLOCK)
+}
+
+@inline(never)
+priv fn seek_block(mut blocks: Blocks, source: [u8], start: u64) {
+    if start + MARGIN > source.len() {
+        blocks.start = start
+        blocks.starts = 0
+        return
+    }
+    let bits = if start == blocks.start + BLOCK { blocks.ahead } else { bits_of(source, start) }
+    blocks.line_carry = 0
+    load_block(mut blocks, source, start, bits, stops_of(bits.word, 0))
+}
+
+// After a `.` every word is a name, so the lookup of keywords can be left out.
+@repr(u8)
+@derive(Copy)
+priv enum Words { Keywords, Names }
+
+@inline(always)
+@overflow(wrap)
+priv fn read_quick(
+    source: [u8],
+    mut position: u64,
+    mut blocks: Blocks,
+    mut texts: Texts,
+    mut token: Token,
+    words: Words,
+) -> bool {
+    if blocks.starts == 0 && !next_block(mut blocks, source) { return false }
+    let bit = blocks.starts.trailing_zeros()
+    let start = blocks.start + bit
+    let after_line_break = (blocks.after >> bit) & 1 == 1
+    let rest = source[start..start + BLOCK + 16]
+    let first = STARTS[rest[0].to_u64()]
+    if first.rank <= STARTS[rest[1].to_u64()].joins {
+        if first.kind is .Trivia || (rest[0] == '/' && rest[1] is '/' | '*') { return false }
+        if !scan_at(source, start, after_line_break, mut texts, mut token) { return false }
+        position = token.end.to_u64()
+        seek(mut blocks, source, position)
+        return true
+    }
+    // Branches, not a select: the parser branches on the kind, and must not wait for the lookup of a word.
+    if !(first.kind is .Word) {
+        blocks.starts &= blocks.starts - 1
+        position = start + 1
+        token = Token { start: start.to_u32(), end: (start + 1).to_u32(), kind: first.symbol, after_line_break }
+        return true
+    }
+    let len = ((blocks.stops >> bit >> 1) | (blocks.stops_ahead << (BLOCK - 1 - bit))).trailing_zeros() + 1
+    if len >= BLOCK || rest[len] >= 0x80 || rest[len] == '\\' { return false }
+    // Not from `len`: the next token would wait for it.
+    blocks.starts &= blocks.starts - 1
+    position = start + len
+    let kind: Token.Kind = if words is .Names { .Identifier } else { word_kind(rest, len) }
+    token = Token { start: start.to_u32(), end: (start + len).to_u32(), kind, after_line_break }
+    true
+}
+
+// Reads a `.` at `position` and the name after it at once. Gives its end, or 0 when `read_quick` must read them.
+@inline(always)
+@overflow(wrap)
+priv fn read_member(source: [u8], mut position: u64, mut blocks: Blocks) -> u64 {
+    let start = position + 1
+    let bit = start - blocks.start
+    if byte_at(source, position) != '.' || bit >= BLOCK || (blocks.starts >> bit) & 1 == 0 { return 0 }
+    let rest = source[start..start + BLOCK + 16]
+    if !(STARTS[rest[0].to_u64()].kind is .Word) { return 0 }
+    let len = ((blocks.stops >> bit >> 1) | (blocks.stops_ahead << (BLOCK - 1 - bit))).trailing_zeros() + 1
+    if len >= BLOCK || rest[len] >= 0x80 || rest[len] == '\\' { return 0 }
+    blocks.starts &= (std.u64.MAX << bit) << 1
+    position = start + len
+    position
+}
+
+@inline(never)
+priv fn scan_at(source: [u8], at: u64, after_line_break: bool, mut texts: Texts, mut token: Token) -> bool {
+    let first = source[at]
+    let scanned = try {
+        if first == '"' || first == '\'' {
+            scan_string(source, at)?
+        } else if std.text.is_ascii_digit(first) {
+            scan_number(source, at)?
+        } else if may_be_comment(source, at) {
+            return false
+        } else {
+            scan_token(source, at)?
+        }
+    } catch { Error { .. } => return false }
+    if scanned.needs_decoding { note_text(mut texts, source, at, scanned) }
+    token = token_of(at, scanned, after_line_break)
+    true
+}
+
+@inline(always)
+priv fn may_be_comment(source: [u8], at: u64) -> bool {
+    let next = byte_at(source, at + 1)
+    match source[at] {
+        '<' => next == '!',
+        '-' => next == '-' && byte_at(source, at + 2) == '>',
+        _ => false,
+    }
+}

@@ -1,0 +1,38 @@
+namespace lava
+
+// Only a tag may see an escape that is wrong. The one of a `Type` has types between its texts.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum TemplateUse { Plain, Tagged, Type }
+
+priv fn parse_template(mut parser: Parser, use: TemplateUse) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    let is_open = parser.token.kind == .TemplateHead
+    parse_template_text(mut parser, use)?
+    while is_open {
+        let is_type = use == .Type
+        let item = if is_type { parse_inner_type(mut parser)? } else { parse_expression<Fresh>(mut parser, .Sequence)? }
+        parser.pending.push(item)
+        if parser.token.kind != .RightBrace { fail expected(parser, .RightBrace) }
+        parser.token = parser.lexer.rescan_template(parser.token)?
+        is_open = parser.token.kind == .TemplateMiddle
+        parse_template_text(mut parser, use)?
+    }
+    let parts = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .Template { parts })
+}
+
+priv fn parse_template_text(mut parser: Parser, use: TemplateUse) fails { Error } {
+    let has_bad_escape = parser.token.is_restricted
+    if has_bad_escape && use != .Tagged { fail Error { at: parser.token.start, kind: .InvalidEscape } }
+    let text = leaf(mut parser, .TemplateElement { has_escape: parser.token.needs_decoding, has_bad_escape })?
+    parser.pending.push(text)
+}
+
+priv fn parse_tagged(mut parser: Parser, start: u32, tag: NodeId) -> NodeId fails { Error } {
+    // https://tc39.es/ecma262/#sec-left-hand-side-expressions-static-semantics-early-errors
+    if parser.tree.node(tag).data is .Chain { .. } { fail unexpected(parser) }
+    let template = parse_template(mut parser, .Tagged)?
+    finish(mut parser, start, .TaggedTemplate { tag, template })
+}

@@ -1,0 +1,116 @@
+namespace lava
+
+test "a word, declaration or rest in a place that refuses it gives its error and where it is" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("a?..b", 3, .UnexpectedToken),
+        ("async\n(a) => b", 10, .UnexpectedToken),
+        ("var enum = 1", 4, .ReservedName),
+        ("function f() { class A { static { return } } }", 34, .ReturnOutsideFunction),
+        ("if (a) const b = 1", 7, .NestedDeclaration),
+        ("if (a) class b { }", 7, .NestedDeclaration),
+        ("if (a) let [b] = c", 11, .UnexpectedToken),
+        ("if (a) let b", 11, .UnexpectedToken),
+        ("while (a) function b() { }", 10, .NestedDeclaration),
+        ("for (;;) function b() { }", 9, .NestedDeclaration),
+        ("if (a) function* b() { }", 7, .NestedDeclaration),
+        ("if (a) async function b() { }", 7, .NestedDeclaration),
+        ("if (a) b: function c() { }", 10, .NestedDeclaration),
+        ("a: let b = 1; a: const c = 1", 7, .UnexpectedToken),
+        ("a: async function b() { }", 3, .NestedDeclaration),
+        ("with (a) class b { }", 9, .NestedDeclaration),
+        ("for (async of a) b", 11, .UnexpectedToken),
+        ("for (let.a of b) c", 11, .UnexpectedToken),
+        ("im\\u0070ort(a)", 0, .UnexpectedToken),
+        ("for (var a o\\u0066 b) c", 11, .UnexpectedToken),
+        ("({ g\\u0065t a() { } })", 12, .UnexpectedToken),
+        ("class A { st\\u0061tic a() { } }", 22, .UnexpectedToken),
+        ("v\\u0061r a", 0, .UnexpectedToken),
+        ("[...a,] = b", 1, .InvalidTarget),
+        ("[...a /*,*/ , ] = b", 1, .InvalidTarget),
+        ("({ ...a, } = b)", 3, .InvalidTarget),
+        ("async (...a,) => b", 7, .InvalidTarget),
+        ("({ get a(b) { } })", 8, .InvalidAccessor),
+        ("({ set a() { } })", 8, .InvalidAccessor),
+        ("({ set a(...b) { } })", 8, .InvalidAccessor),
+        ("class A { get a(b) { } }", 15, .InvalidAccessor),
+        ("({ *a(yield) { } })", 6, .ReservedName),
+        ("function* f() { var yield }", 20, .ReservedName),
+        ("async function f() { ({ await }) }", 30, .UnexpectedToken),
+        ("function* f() { (a = yield) => b }", 21, .SuspensionInParameters),
+        ("async function f() { (a = await b) => c }", 26, .SuspensionInParameters),
+        ("async await => a", 6, .ReservedName),
+        (r"async aw\u0061it => a", 6, .ReservedName),
+        ("async (await) => a", 7, .ReservedName),
+    ]
+    assert wrong_errors(cases) == ""
+}
+
+test "what looks like a wrong nested form, and is right, is accepted" {
+    let sources: Vec<str> = [
+        "if (a) function b() { }",
+        "a: function b() { }",
+        "a: b: function c() { }",
+        "if (a) let\nb",
+        "if (a) let\n{ }",
+        "while (a) var b",
+        "l\\u0065t\na",
+        "a.im\\u0070ort",
+        "({ v\\u0061r: a })",
+        "\\u0061sync",
+        "[...a /*,*/] = b",
+        "[...a,]",
+        "({ set a(b) { } })",
+        "({ set a([b]) { } })",
+        "(a = async () => await b) => c",
+        "(a = async () => { await b }) => c",
+        "function f(yield, await) { }",
+        "function* f() { (a = function* () { yield }) => b }",
+        "function* f() { yield; (a) => b }",
+        "async function f() { await a; (b) => c }",
+        "for (async in a) b",
+        "for (async.a of b) c",
+        "await => a",
+        "(await) => a",
+        "async yield => a",
+        "(await, async a => b)",
+        "async\nfunction f() { }",
+        "a\nasync\nfunction f() { }",
+    ]
+    assert refused_sources(sources, .Script) == ""
+}
+
+test "a module has await at its top and import.meta" {
+    let sources: Vec<str> = [
+        "await a",
+        "for (await a + b; ;) c",
+        "for (using of = a; ;) b",
+        "for (using of   = a; ;) b",
+        "import.meta.url",
+        "new import.meta.a()",
+        "for (async of => { }; ;) a",
+        "let a = await b; () => { }",
+        "import source a from 'b'",
+        "import source from from 'a'",
+        "import source from 'a'",
+        "import source, { a } from 'b'",
+    ]
+    assert refused_sources(sources, .Module) == ""
+    assert refused_sources(["await a"], .Script) != ""
+    assert refused_sources(["() => await a"], .Module) != ""
+}
+
+test "import keeps its phase" {
+    let source = std.bytes.of_str("import(a); import.source(a); import.defer(a)")
+    let phases: Vec<str> = []
+    let tree = parse(source, Options {})?
+    for node in tree.nodes() {
+        if node.data is .ImportCall { phase, .. } { phases.push("$phase") }
+    }
+    assert std.text.join(phases, " ") == "ImportPhase.Evaluation ImportPhase.Source ImportPhase.Defer"
+}
+
+test "using on a line of its own is a name" {
+    let source = std.bytes.of_str("using\na = 1")
+    let statements = [node for node in parse(source, Options {})?.nodes() if node.data is .ExpressionStatement { .. }]
+    assert statements.len() == 2
+}

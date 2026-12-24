@@ -1,0 +1,172 @@
+namespace lava.strip
+
+// Strips types with one pass over the nodes, to prove that the tree has what that needs.
+priv struct Strip {
+    source: Vec<u8>,
+    // Statements that are gone. What they hold is not judged.
+    erased: Vec<(u32, u32)> = [],
+    refused: Vec<u32> = [],
+}
+
+priv fn blank(mut strip: Strip, start: u32, end: u32) {
+    for at in start.to_u64()..end.to_u64() {
+        let byte = strip.source[at]
+        if byte != '\n' && byte != '\r' { strip.source[at] = ' ' }
+    }
+}
+
+// Blanks the item and the comma after it.
+priv fn blank_item(source: [u8], mut strip: Strip, start: u32, end: u32) {
+    blank(mut strip, start, end)
+    let at = end.to_u64()
+    while at < source.len() {
+        if source[at] == '/' && source[at + 1] == '*' {
+            at += 2
+            while !(source[at] == '*' && source[at + 1] == '/') { at += 1 }
+            at += 2
+        } else if source[at] == '/' && source[at + 1] == '/' {
+            while at < source.len() && source[at] != '\n' { at += 1 }
+        } else if source[at] <= ' ' {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at < source.len() && source[at] == ',' { blank(mut strip, at.to_u32(), at.to_u32() + 1) }
+}
+
+priv fn is_type_word(word: [u8]) -> bool {
+    for known in ["public", "private", "protected", "readonly", "override", "abstract", "declare"] {
+        if std.bytes.of_str(known).view_of() == word { return true }
+    }
+    false
+}
+
+// Blanks the words before the name of a member that only TypeScript has.
+priv fn blank_words(source: [u8], mut strip: Strip, start: u32, end: u32) {
+    let at = start.to_u64()
+    while at < end.to_u64() {
+        if source[at] == '/' && source[at + 1] == '*' {
+            at += 2
+            while !(source[at] == '*' && source[at + 1] == '/') { at += 1 }
+            at += 2
+            continue
+        }
+        let from = at
+        while at < end.to_u64() && source[at] >= 'a' && source[at] <= 'z' { at += 1 }
+        if is_type_word(source[from..at]) { blank(mut strip, from.to_u32(), at.to_u32()) }
+        if at == from { at += 1 }
+    }
+}
+
+priv fn holds_types_only(tree: lava.Tree, body: Option<lava.NodeId>) -> bool {
+    let .Some(id) = body else { return true }
+    let .ModuleBlock { body: list } = tree.node(id).data else { return false }
+    for item in tree.list(list) {
+        if !is_plain_type(tree, item) { return false }
+    }
+    true
+}
+
+// Node refuses a namespace that holds anything else, though a `declare` in it is gone too.
+priv fn is_plain_type(tree: lava.Tree, id: lava.NodeId) -> bool {
+    match tree.node(id).data {
+        .Interface { .. } | .TypeAlias { .. } => true,
+        .Namespace { body, .. } => holds_types_only(tree, body),
+        .ExportDeclaration { declaration } => is_plain_type(tree, declaration),
+        .Modified { item, .. } => tree.node(item).data is .Namespace { .. },
+        _ => false,
+    }
+}
+
+// Whether a statement is gone without its types.
+priv fn is_type(tree: lava.Tree, id: lava.NodeId) -> bool {
+    match tree.node(id).data {
+        .Interface { .. } | .TypeAlias { .. } | .FunctionOverload { .. } | .ExportNamespace { .. } => true,
+        .Modified { modifiers, .. } => modifiers.is_declare,
+        .Namespace { body, .. } => holds_types_only(tree, body),
+        .ImportEquals { is_type, .. }
+        | .Import { is_type, .. }
+        | .ExportNames { is_type, .. }
+        | .ExportAll { is_type, .. } => is_type,
+        .ExportDeclaration { declaration } => is_type(tree, declaration),
+        .ExportDefault { value } => is_type(tree, value),
+        .Decorated { item, .. } => is_type(tree, item),
+        _ => false,
+    }
+}
+
+priv fn end_of(tree: lava.Tree, id: lava.NodeId) -> u32 { tree.node(id).end }
+
+priv fn strip_node(source: [u8], tree: lava.Tree, index: u64, mut strip: Strip) {
+    let id: lava.NodeId = std.arena.Ordinal.of(index)
+    let node = tree.node(id)
+    if is_type(tree, id) {
+        strip.erased.push((node.start, node.end))
+        blank(mut strip, node.start, node.end)
+        return
+    }
+    match node.data {
+        .Typed { target: inner, .. }
+        | .As { expression: inner, .. }
+        | .Satisfies { expression: inner, .. }
+        | .NonNull { expression: inner } => blank(mut strip, end_of(tree, inner), node.end),
+        .Instantiation { types_start, .. } => blank(mut strip, types_start, node.end),
+        .ReturnType { .. }
+        | .TypeParameters { .. }
+        | .Implements { .. }
+        | .MethodSignature { .. }
+        | .IndexSignature { .. } => blank(mut strip, node.start, node.end),
+        .ThisParameter { .. } => blank_item(source, mut strip, node.start, node.end),
+        .ImportSpecifier { is_type: true, .. }
+        | .ExportSpecifier { is_type: true, .. } => blank_item(source, mut strip, node.start, node.end),
+        .Modified { item, modifiers } => match tree.node(item).data {
+            .ClassDeclaration { .. } => blank(mut strip, node.start, tree.node(item).start),
+            .Field { key, .. } if !modifiers.is_abstract => blank_words(
+                source,
+                mut strip,
+                node.start,
+                tree.node(key).start,
+            ),
+            .Method { key, .. } => blank_words(source, mut strip, node.start, tree.node(key).start),
+            .Field { .. } | .MethodSignature { .. } | .IndexSignature { .. } => blank(mut strip, node.start, node.end),
+            .TypeParameter { .. } => (),
+            // A property that a parameter makes.
+            _ => strip.refused.push(node.start),
+        },
+        .Enum { .. }
+        | .Namespace { .. }
+        | .ImportEquals { .. }
+        | .ExportEquals { .. }
+        | .TypeAssertion { .. } => strip.refused.push(node.start),
+        _ => (),
+    }
+}
+
+priv fn stripped(source: [u8], options: lava.Options) -> str fails { lava.Error, std.Malformed } {
+    let tree = lava.parse(source, options)?
+    let strip = Strip { source: source.to_vec() }
+    for index in 0..tree.nodes().len() { strip_node(source, tree, index, mut strip) }
+    for at in strip.refused {
+        let is_gone = false
+        for (start, end) in strip.erased {
+            if start <= at && at < end { is_gone = true }
+        }
+        if !is_gone { return "refused" }
+    }
+    std.text.from_utf8_slice(strip.source)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("target/strip/list.txt")?.lines() {
+        let parts = line.split(" ")
+        let source = std.sys.Fs.read(parts[0])?
+        let options = lava.Options { goal: lava.trees.goal_of(parts[1]), dialect: lava.trees.dialect_of(parts[2]) }
+        let text = try { stripped(source, options)? } catch {
+            lava.Error { .. } => "error",
+            std.Malformed { .. } => "error",
+        }
+        std.sys.write_text(parts[3], text)?
+    }
+    0
+}

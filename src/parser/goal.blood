@@ -1,0 +1,91 @@
+namespace lava
+
+@derive(Copy)
+pub struct Options {
+    pub goal: Goal = .Script,
+    pub dialect: Dialect = .JavaScript,
+    /// True to parse `<` at the start of an expression as JSX. TypeScript then has no `<T>a` type assertions.
+    pub has_jsx: bool = false,
+    /// The context of a direct `eval`, when the source is its code.
+    pub place: EvalPlace = EvalPlace {},
+}
+
+/// The context of a direct `eval` call, which decides what its code may contain. These permissions are added to those
+/// of the `Goal`. Ignored for `Dialect.Declarations`.
+@derive(Copy)
+pub struct EvalPlace {
+    pub is_strict: bool = false,
+    pub has_await: bool = false,
+    pub has_yield: bool = false,
+    pub has_new_target: bool = false,
+    pub has_super_property: bool = false,
+    pub has_super_call: bool = false,
+    /// True in a class field initializer, where `arguments` is an early error.
+    pub refuses_arguments: bool = false,
+}
+
+priv fn context_of_goal(options: Options) -> Context {
+    let place = options.place
+    let context = Context {
+        is_strict: place.is_strict,
+        has_await: place.has_await,
+        has_yield: place.has_yield,
+        has_new_target: place.has_new_target,
+        has_super_property: place.has_super_property,
+        has_super_call: place.has_super_call,
+        refuses_arguments: place.refuses_arguments,
+    }
+    match options.goal {
+        .Script | .Function { .. } => (),
+        .Module => { context.has_await = true; context.is_strict = true },
+        .FunctionBody => { context.has_return = true; context.has_new_target = true },
+        .Expression => {
+            context.has_new_target = true
+            context.has_super_property = true
+            context.has_super_call = true
+        },
+    }
+    // Nothing runs in a declaration file, so its names need not be right for code.
+    if options.dialect == .Declarations { Context {} } else { context }
+}
+
+// Adds what the source holds to `pending`.
+priv fn parse_goal(mut parser: Parser) fails { Error } {
+    match parser.goal {
+        .Expression => {
+            let expression = parse_expression<Fresh>(mut parser, .Sequence)?
+            parser.pending.push(expression)
+        },
+        .Function { body_start } => {
+            let function = parse_expression<Fresh>(mut parser, .Assignment)?
+            if !has_body_at(parser.tree, function, body_start) {
+                fail Error { at: body_start, kind: .BodyOutOfPlace }
+            }
+            parser.pending.push(function)
+        },
+        .Script | .Module | .FunctionBody => {
+            parse_directives(mut parser, 0, true)?
+            if parser.recovers { return recover_items(mut parser, .Program)? }
+            while parser.token.kind != .End {
+                let item = parse_program_item(mut parser)?
+                parser.pending.push(item)
+            }
+        },
+    }
+    if parser.token.kind != .End { fail unexpected(parser) }
+}
+
+@inline
+priv fn parse_program_item(mut parser: Parser) -> NodeId fails { Error } {
+    match parser.goal {
+        .Module => parse_module_item(mut parser)?,
+        .Script => parse_script_item(mut parser)?,
+        _ => parse_statement(mut parser)?,
+    }
+}
+
+// https://tc39.es/ecma262/#sec-createdynamicfunction: neither text may reach into the other.
+priv fn has_body_at(tree: Tree, function: NodeId, start: u32) -> bool {
+    let .FunctionExpression { body, .. } = tree.node(function).data else { return false }
+    tree.node(body).start == start
+}

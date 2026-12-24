@@ -1,0 +1,80 @@
+namespace lava
+
+// The values of the texts with an escape, in the order of the source. Most sources have few, so a node does not hold
+// where its own is: it is found by where it starts.
+priv struct Texts {
+    all: Vec<TextValue> = [],
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+@derive(Copy)
+priv struct TextValue {
+    start: u32,
+    // In `bytes`. The one before ends where this one starts.
+    end: u32,
+}
+
+/// The value of a string, name or template element, with escapes decoded and without quotes or the `#` of a private
+/// name. `.None` for other nodes, and for a template element with an invalid escape. A lone surrogate is encoded as
+/// three bytes: https://wtf-8.codeberg.page/.
+pub fn Tree.text(tree: Tree, id: NodeId) -> Option<[u8]> from { tree } {
+    let source = tree.source
+    let node = tree.nodes[id.index()]
+    let (start, end) = (node.start.to_u64(), node.end.to_u64())
+    let has_escape = match node.data {
+        .String { has_escape } | .TemplateElement { has_escape, .. } | .PrivateName { has_escape }
+        | .Reference { has_escape, .. } | .Binding { has_escape } | .Name { has_escape } | .Label { has_escape }
+        | .TypeName { has_escape } => has_escape,
+        .JsxName => false,
+        _ => return .None,
+    }
+    if has_escape { return find_text(tree.texts, node.start) }
+    match node.data {
+        .String { .. } => .Some(source[start + 1..end - 1]),
+        .TemplateElement { .. } => .Some(source[start + 1..template_text_end(source, end)]),
+        .PrivateName { .. } => .Some(source[start + 1..end]),
+        _ => .Some(source[start..end]),
+    }
+}
+
+priv fn find_text(texts: Texts, start: u32) -> Option<[u8]> from { texts } {
+    let at = texts.all.view_of().partition_point { value => value.start < start }
+    if at == texts.all.len() || texts.all[at].start != start { return .None }
+    let from: u64 = if at == 0 { 0 } else { texts.all[at - 1].end.to_u64() }
+    .Some(texts.bytes.view_of()[from..texts.all[at].end.to_u64()])
+}
+
+// Of a token that the lexer has accepted.
+@inline(never)
+priv fn note_text(mut texts: Texts, source: [u8], start: u64, scanned: Scanned) {
+    let end = scanned.end.to_u64()
+    match scanned.kind {
+        .StringLiteral => push_string_value(source, start + 1, end - 1, mut texts.bytes),
+        .TemplateLiteral | .TemplateTail | .TemplateHead | .TemplateMiddle => {
+            // With a wrong escape it has no value.
+            if scanned.is_restricted { return }
+            push_string_value(source, start + 1, template_text_end(source, end), mut texts.bytes)
+        },
+        _ => {
+            let from = if source[start] == '#' { start + 1 } else { start }
+            // The lexer has accepted it.
+            let _ = push_rare_word(source, from, from, mut texts.bytes) catch { Error { .. } => return }
+        },
+    }
+    texts.all.push(TextValue { start: start.to_u32(), end: texts.bytes.len().to_u32() })
+}
+
+// Before the "`" or "${" that ends a part of a template.
+@inline
+priv fn template_text_end(source: [u8], end: u64) -> u64 {
+    if source[end - 1] == '`' { end - 1 } else { end - 2 }
+}
+
+// Takes back what starts at `at` or later.
+priv fn rewind_texts(mut texts: Texts, at: u64) {
+    let count = texts.all.len()
+    while count > 0 && texts.all[count - 1].start.to_u64() >= at { count -= 1 }
+    if count == texts.all.len() { return }
+    texts.all.truncate(count)
+    texts.bytes.truncate(if count == 0 { 0 } else { texts.all[count - 1].end.to_u64() })
+}

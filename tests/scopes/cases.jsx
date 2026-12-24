@@ -1,0 +1,1 @@
+var A, b = { c: A }; function F(p) { return <A x={p} {...b}>{p}<b.c/><this.d/><p/><F>{(q) => <q.r s={q}/>}</F><G/></A> } let _d = <_d/>; const é = () => <é e="A">A b</é>; { let A = 1; <A></A> } <A-b/>; <A:b/>; <b.A.b/>;

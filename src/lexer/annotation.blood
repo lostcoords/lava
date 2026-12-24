@@ -1,0 +1,99 @@
+namespace lava
+
+/// The meaning of a comment to tools such as bundlers, minifiers and coverage reporters. `Prose` has none.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Comment.Content {
+    Prose,
+    /// A legal comment, which minifiers keep: `/*!`, `//!`, `@license` or `@preserve`.
+    /// https://esbuild.github.io/api/#legal-comments
+    License,
+    /// `/** */`. https://jsdoc.app
+    Jsdoc,
+    JsdocLicense,
+    /// `#__PURE__` or `@__PURE__`. https://github.com/javascript-compiler-hints/compiler-notations-spec
+    Pure,
+    /// `#__NO_SIDE_EFFECTS__` or `@__NO_SIDE_EFFECTS__`
+    NoSideEffects,
+    /// `#__KEY__` or `@__KEY__`: the string after it is a property name. https://esbuild.github.io/api/#mangle-key
+    PropertyKey,
+    /// `webpackChunkName: "a"`. https://webpack.js.org/api/module-methods/#magic-comments
+    Webpack,
+    /// `turbopackOptional: true`
+    Turbopack,
+    /// Any comment that starts with `@vite`, such as `@vite-ignore`.
+    Vite,
+    /// `v8 ignore`, `c8 ignore`, `istanbul ignore` or `node:coverage`
+    Coverage,
+    /// `v8 ignore file` or `istanbul ignore file`
+    CoverageFile,
+}
+
+// Of the text between `/*` and `*/`. The lexer looked for the mark of a license on its way to the end.
+@inline
+priv fn block_content(text: [u8], is_license: bool) -> Comment.Content {
+    if text.len() < 2 || text[0] != '*' { return plain_content(text, is_license) }
+    if text[1] == '*' && text.all({ c => c == '*' }) { return .Prose }
+    if is_license { .JsdocLicense } else { .Jsdoc }
+}
+
+// Of the text after `//`.
+@inline
+priv fn line_content(text: [u8]) -> Comment.Content {
+    let at = std.bytes.find_byte(text, 0, text.len(), '@')
+    while at < text.len() && !names_license(text, at) {
+        at = std.bytes.find_byte(text, at + 1, text.len(), '@')
+    }
+    plain_content(text, at < text.len())
+}
+
+@inline
+priv fn plain_content(text: [u8], is_license: bool) -> Comment.Content {
+    if text.len() == 0 { return .Prose }
+    if text[0] == '!' { return .License }
+    let at: u64 = 0
+    while at < text.len() && std.text.is_ascii_space(text[at]) { at += 1 }
+    if at == text.len() { return .Prose }
+    // Most comments are plain words.
+    let may_be_known = text[at] is '@' | '#' | 'w' | 't' | 'v' | 'c' | 'n' | 'i'
+    if may_be_known && annotation(text[at..]) is .Some(content) { return content }
+    if is_license { .License } else { .Prose }
+}
+
+@inline(never)
+priv fn annotation(text: [u8]) -> Option<Comment.Content> {
+    if text[0] is '@' | '#' {
+        let name = text[1..]
+        if std.bytes.starts_with(name, b"__PURE__") { return .Some(.Pure) }
+        if std.bytes.starts_with(name, b"__NO_SIDE_EFFECTS__") { return .Some(.NoSideEffects) }
+        let is_key = std.bytes.starts_with(name, b"__KEY__") && name[7..].all({ c => std.text.is_ascii_space(c) })
+        if is_key { return .Some(.PropertyKey) }
+        return if text[0] == '@' && std.bytes.starts_with(name, b"vite") { .Some(.Vite) } else { .None }
+    }
+    if is_option(text, b"webpack") { return .Some(.Webpack) }
+    if is_option(text, b"turbopack") { return .Some(.Turbopack) }
+    if std.bytes.starts_with(text, b"v8 ignore") { return .Some(coverage(text[9..])) }
+    if std.bytes.starts_with(text, b"istanbul ignore") { return .Some(coverage(text[15..])) }
+    let is_other = std.bytes.starts_with(text, b"c8 ignore") || std.bytes.starts_with(text, b"node:coverage")
+    if is_other { .Some(.Coverage) } else { .None }
+}
+
+priv fn coverage(rest: [u8]) -> Comment.Content {
+    let is_file = std.bytes.starts_with(rest, b" file") && (rest.len() == 5 || std.text.is_ascii_space(rest[5]))
+    if is_file { .CoverageFile } else { .Coverage }
+}
+
+// `webpackChunkName`, not `webpack is`.
+priv fn is_option(text: [u8], tool: [u8]) -> bool {
+    std.bytes.starts_with(text, tool) && text.len() > tool.len() && std.text.is_ascii_upper(text[tool.len()])
+}
+
+// Of the `@` at `at`. `@param` is common, so two letters are compared first.
+@inline
+priv fn names_license(text: [u8], at: u64) -> bool {
+    match byte_at(text, at + 1) {
+        'l' => has_text(text, at + 1, "license"),
+        'p' => byte_at(text, at + 2) == 'r' && has_text(text, at + 1, "preserve"),
+        _ => false,
+    }
+}

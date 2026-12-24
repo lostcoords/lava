@@ -1,0 +1,103 @@
+namespace lava
+
+priv const JSX_TEXT_STOPS: std.bytes.ByteSet = std.bytes.ByteSet.of("<{>}&")
+
+/// Reads the next token between JSX tags: `JsxText`, `<`, `{` or `End`. Call it instead of `next`.
+/// https://react.github.io/jsx/#prod-JSXText
+pub fn Lexer.next_jsx_text(mut lexer: Lexer) -> Token fails { Error } {
+    let start = lexer.at
+    end_scan(mut lexer, start, scan_jsx_text(lexer.source, start)?, false)
+}
+
+priv fn scan_jsx_text(source: [u8], start: u64) -> Scanned fails { Error } {
+    match byte_at(source, start) {
+        '<' => return Scanned { end: (start + 1).to_u32(), kind: .Less },
+        '{' => return Scanned { end: (start + 1).to_u32(), kind: .LeftBrace },
+        _ => if start >= source.len() { return Scanned { end: start.to_u32(), kind: .End } },
+    }
+    let end = jsx_text_end(source, start)
+    let needs_decoding = byte_at(source, end) == '&'
+    while byte_at(source, end) == '&' { end = jsx_text_end(source, end + 1) }
+    let stop = byte_at(source, end)
+    if stop == '>' || stop == '}' { fail error_at(.InvalidCharacter, end) }
+    Scanned { end: end.to_u32(), kind: .JsxText, needs_decoding }
+}
+
+// Most texts are the space between two tags.
+@inline(always)
+priv fn jsx_text_end(source: [u8], from: u64) -> u64 {
+    let at = from
+    if at < source.len() && source[at] == '\n' { at = space_end(source, at + 1) }
+    while at < source.len() && source[at] <= ' ' { at += 1 }
+    if at < source.len() && source[at] == '<' { return at }
+    JSX_TEXT_STOPS.find_first(source, at) ?? source.len()
+}
+
+/// Reads the token after the `=` of a JSX attribute. Call it instead of `next`: a backslash in a JSX string is an
+/// ordinary character. For a string, `after_line_break` is always false.
+/// https://react.github.io/jsx/#prod-JSXAttributeValue
+pub fn Lexer.next_jsx_value(mut lexer: Lexer) -> Token fails { Error } {
+    let start = read_trivia(mut lexer)?.end
+    let quote = byte_at(lexer.source, start)
+    if quote == '"' || quote == '\'' {
+        return end_scan(mut lexer, start, scan_jsx_string(lexer.source, start, quote)?, false)
+    }
+    lexer.at = start
+    lexer.next()?
+}
+
+// Reads the `="a"` that directly follows a name. `token` is then the string.
+@inline(always)
+priv fn next_joined_string(mut lexer: Lexer, mut token: Token) -> bool fails { Error } {
+    let start = lexer.at + 1
+    let quote = byte_at(lexer.source, start)
+    if byte_at(lexer.source, lexer.at) != '=' || !(quote is '"' | '\'') { return false }
+    token = end_scan(mut lexer, start, scan_jsx_string(lexer.source, start, quote)?, false)
+    true
+}
+
+@inline(always)
+priv fn skip_byte(mut lexer: Lexer) {
+    lexer.at += 1
+    seek(mut lexer.blocks, lexer.source, lexer.at)
+}
+
+priv fn scan_jsx_string(source: [u8], start: u64, quote: u8) -> Scanned fails { Error } {
+    let close = short_string_end(source, start + 1, quote)
+    let needs_decoding = byte_at(source, close) == '&'
+    if needs_decoding { close = std.bytes.find_byte(source, close, source.len(), quote) }
+    if close == source.len() { fail error_at(.UnterminatedString, start) }
+    Scanned { end: (close + 1).to_u32(), kind: .StringLiteral, needs_decoding }
+}
+
+// The first `quote` or `&`. Most strings end within 16 bytes, so the search is not behind a call.
+@inline(always)
+priv fn short_string_end(source: [u8], from: u64, quote: u8) -> u64 {
+    let at = from
+    while source.len() - at >= 16 {
+        let bytes = std.simd.u8x16.load(source, at)
+        let stops = ((bytes == quote) | (bytes == '&')).bitmask()
+        if stops != 0 { return at + stops.trailing_zeros().to_u64() }
+        at += 16
+    }
+    std.bytes.find_byte2(source, at, source.len(), quote, '&')
+}
+
+/// Extends the word `token` to a full JSX name, which may contain hyphens, as `a-b`.
+/// https://react.github.io/jsx/#prod-JSXIdentifier
+pub fn Lexer.rescan_jsx_name(mut lexer: Lexer, token: Token) -> Token {
+    if byte_at(lexer.source, token.end.to_u64()) != '-' { return token }
+    let end = jsx_name_end(lexer.source, token.end.to_u64())
+    let scanned = Scanned { end: end.to_u32(), kind: .Identifier }
+    end_scan(mut lexer, token.start.to_u64(), scanned, token.after_line_break)
+}
+
+priv fn jsx_name_end(source: [u8], from: u64) -> u64 {
+    let at = from
+    while at < source.len() {
+        let c = char_at(source, at)
+        if c.c != '-' && !is_id_part(c.c) { break }
+        at += c.len
+    }
+    at
+}

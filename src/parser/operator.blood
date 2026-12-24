@@ -1,0 +1,118 @@
+namespace lava
+
+// https://tc39.es/ecma262/#sec-ecmascript-language-expressions
+// Ordered: a later power binds tighter.
+@repr(u8)
+@derive(Copy, Eq, Ord, std.Enum)
+priv enum Power {
+    None,
+    Sequence,
+    Assignment,
+    Conditional,
+    Coalesce,
+    Or,
+    And,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Equality,
+    Relational,
+    Shift,
+    Sum,
+    Product,
+    Exponent,
+    Unary,
+    Postfix,
+    Member,
+}
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum Infix {
+    None,
+    Binary,
+    Logical,
+    Assignment,
+    Conditional,
+    Sequence,
+    Update,
+    Dot,
+    Index,
+    Call,
+    Chain,
+    Tag,
+    Arrow,
+    Greater,
+    Cast,
+}
+
+@derive(Copy)
+priv struct Operator {
+    power: Power = .None,
+    infix: Infix = .None,
+    // The least power of what is right of it.
+    right: Power = .None,
+}
+
+priv const OPERATORS: [Operator; 256] = build_operators()
+
+priv fn build_operators() -> [Operator; 256] {
+    let operators = [Operator {}; 256]
+    for i in 0..Token.Kind.count() {
+        let operator = operator_of(Token.Kind.of(i))
+        // `a ** b ** c` is `a ** (b ** c)`, and all others go on to the left.
+        let is_last = operator.power is .Exponent | .Member
+        let right = if is_last { operator.power } else { Power.of(operator.power.index() + 1) }
+        operators[i] = Operator { right, ..operator }
+    }
+    operators
+}
+
+priv fn operator_of(kind: Token.Kind) -> Operator {
+    // `>` may turn out to be `>>=` or `>=`, so it is looked at wherever one of them could be.
+    if kind == .Greater { return Operator { power: .Exponent, infix: .Greater } }
+    let power = binary_power(kind)
+    if power != .None { return Operator { power, infix: .Binary } }
+    match kind {
+        .Comma => Operator { power: .Sequence, infix: .Sequence },
+        .Question => Operator { power: .Conditional, infix: .Conditional },
+        .Coalesce => Operator { power: .Coalesce, infix: .Logical },
+        .OrOr => Operator { power: .Or, infix: .Logical },
+        .AndAnd => Operator { power: .And, infix: .Logical },
+        .PlusPlus | .MinusMinus => Operator { power: .Postfix, infix: .Update },
+        .Arrow => Operator { power: .Assignment, infix: .Arrow },
+        .Dot => Operator { power: .Member, infix: .Dot },
+        .LeftBracket => Operator { power: .Member, infix: .Index },
+        .LeftParen => Operator { power: .Member, infix: .Call },
+        .TemplateLiteral | .TemplateHead => Operator { power: .Member, infix: .Tag },
+        .As | .Satisfies => Operator { power: .Relational, infix: .Cast },
+        .QuestionDot => Operator { power: .Member, infix: .Chain },
+        k if k >= .Assign && k <= .CoalesceAssign => Operator { power: .Assignment, infix: .Assignment },
+        _ => Operator {},
+    }
+}
+
+priv fn binary_power(kind: Token.Kind) -> Power {
+    match kind {
+        .Bar => .BitOr,
+        .Caret => .BitXor,
+        .Ampersand => .BitAnd,
+        .Equal | .NotEqual | .StrictEqual | .StrictNotEqual => .Equality,
+        .Less | .Greater | .LessEqual | .GreaterEqual | .In | .Instanceof => .Relational,
+        .ShiftLeft | .ShiftRight | .ShiftRightUnsigned => .Shift,
+        .Plus | .Minus => .Sum,
+        .Star | .Slash | .Percent => .Product,
+        .StarStar => .Exponent,
+        _ => .None,
+    }
+}
+
+@inline
+priv fn is_name(kind: Token.Kind) -> bool {
+    kind is .Identifier | .EscapedKeyword || kind >= .Abstract
+}
+
+@inline
+priv fn is_identifier(kind: Token.Kind) -> bool {
+    kind == .Identifier || (kind >= .Abstract && !is_reserved(kind))
+}

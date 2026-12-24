@@ -1,0 +1,47 @@
+namespace lava
+
+/// Appends the children of `id` to `out`, in source order. `out` is not cleared first.
+pub fn Tree.children_into(tree: Tree, id: NodeId, mut out: Vec<NodeId>) {
+    Children.push(data_of(tree, id), tree, mut out)
+}
+
+// The parts of a `Node.Data` that are ids. They are declared in the order of the source.
+@deriver(derive_children, uses: [push_one, push_some, push_list])
+priv trait Children {
+    fn push(data: Self, tree: Tree, mut out: Vec<NodeId>)
+}
+
+@budget(max_steps: 5000000)
+priv fn derive_children(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let arms: Vec<std.meta.MatchArm> = []
+    for variant in s.variants() {
+        let calls: Vec<std.meta.Expr> = []
+        for field in variant.fields {
+            let inner = std.meta.instance_item(s, field.ty, "std.Option")
+            let .Named { def, .. } = std.meta.ty_node(s, inner ?? field.ty) else { continue }
+            let value = std.meta.local(mut b, field.name)
+            let (tree, out) = (std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+            match std.meta.def_info(s, def).path {
+                "lava.NodeId" if inner is .None => calls.push(quote { push_one($value, mut $out) }),
+                "lava.NodeId" => calls.push(quote { push_some($value, mut $out) }),
+                "lava.ListId" => calls.push(quote { push_list($tree, $value, mut $out) }),
+                _ => (),
+            }
+        }
+        let pattern = std.meta.variant_bind_pat(mut b, s.target, variant.name, "", variant.fields)
+        arms.push(std.meta.arm(mut b, pattern, quote { ..$calls; () }))
+    }
+    let data = std.meta.param(mut b, 0)
+    std.meta.emit_one(b, "push", .Default, quote { match $data { ..$arms } })
+}
+
+priv fn push_one(id: NodeId, mut out: Vec<NodeId>) { out.push(id) }
+
+priv fn push_some(id: Option<NodeId>, mut out: Vec<NodeId>) {
+    if id is .Some(child) { out.push(child) }
+}
+
+priv fn push_list(tree: Tree, list: ListId, mut out: Vec<NodeId>) {
+    for child in tree.list(list) { out.push(child) }
+}

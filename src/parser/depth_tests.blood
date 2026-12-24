@@ -1,0 +1,91 @@
+namespace lava
+
+// What opens a level, what is in the middle, and what closes a level.
+priv const NESTED: [(str, str, str); 34] = [
+    ("(", "a", ")"),
+    ("[", "a", "]"),
+    ("({ a: ", "b", " })"),
+    ("f(", "a", ")"),
+    ("a[", "b", "]"),
+    ("a?.[", "b", "]"),
+    ("`$${", "a", "}`"),
+    ("- ", "a", ""),
+    ("a = ", "b", ""),
+    ("a ** ", "b", ""),
+    ("a || (", "b", ")"),
+    ("a ? b : ", "c", ""),
+    ("a => ", "b", ""),
+    ("async a => ", "b", ""),
+    ("a => { ", "", "}"),
+    ("(a = ", "b", ") => c"),
+    ("new ", "a", ""),
+    ("import(", "a", ")"),
+    ("({ [", "a", "]: b })"),
+    ("({ a() { ", "", "} })"),
+    ("(class extends ", "a", " { })"),
+    ("(class { a = ", "b", " })"),
+    ("(class { static { ", "", "} })"),
+    ("{", "", "}"),
+    ("function f() { ", "", "}"),
+    ("if (a) b; else ", "c", ""),
+    ("while (a) ", "b", ""),
+    ("for (;;) ", "a", ""),
+    ("do ", "a;", " while (b)"),
+    ("try { ", "", "} finally { }"),
+    ("switch (a) { case b: ", "", "}"),
+    ("with (a) ", "b", ""),
+    ("async (", "a", ")"),
+    ("(a, ", "b", ")"),
+]
+
+priv fn nested(form: (str, str, str), depth: u64) -> str {
+    let (open, middle, close) = form
+    "${std.text.repeat(open, depth)}$middle${std.text.repeat(close, depth)}"
+}
+
+priv fn is_too_deep(error: Option<Error>) -> bool {
+    if error is .Some(found) { found.kind == .TooDeep } else { false }
+}
+
+test "code that is nested too deep gives an error" {
+    let wrong: Vec<str> = []
+    for form in NESTED {
+        let error = error_of(nested(form, 200_000), .Script)
+        if !is_too_deep(error) { wrong.push("${form.0}: $error") }
+    }
+    let inside: Vec<(str, str, str)> = [
+        ("var ", "[", "] = a"),
+        ("var ", "{ a: ", " } = b"),
+        ("(class extends ", "class extends ", " { })"),
+    ]
+    for (before, open, after) in inside {
+        let source = "$before${std.text.repeat(open, 200_000)}$after"
+        let error = error_of(source, .Script)
+        if !is_too_deep(error) { wrong.push("$before$open: $error") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "code may be nested 500 deep, and any number of times one after another" {
+    let sources: Vec<str> = [nested(form, 500) for form in NESTED]
+    for form in NESTED { sources.push(std.text.repeat("${nested(form, 2)}\n;", 5000)) }
+    for binding in ["var [a] = b;", "var { a } = b;"] { sources.push(std.text.repeat(binding, 5000)) }
+    assert refused_sources(sources, .Script) == ""
+}
+
+test "recovery stops at code that is nested too deep" {
+    let wrong: [(str, str, str); 3] = [
+        ("function f() { a b; ", "", "}"),
+        ("switch (a) { case b: c d; ", "", "}"),
+        ("class A { a b; c() { ", "", "} }"),
+    ]
+    for i in 0..NESTED.len() + wrong.len() {
+        let form = if i < NESTED.len() { NESTED[i] } else { wrong[i - NESTED.len()] }
+        for depth in [1500u64, 3000] {
+            let open = std.text.repeat(form.0, depth)
+            for source in ["${open}x y;", "${open}x y; ${std.text.repeat(form.2, depth)}"] {
+                assert parse_recovering(std.bytes.of_str(source)).errors.len() > 0
+            }
+        }
+    }
+}

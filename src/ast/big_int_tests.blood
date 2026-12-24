@@ -1,0 +1,11 @@
+namespace lava
+
+test "a BigInt has its value in every base" {
+    let bytes = std.bytes.of_str("0n; 1_000n; 0xFFFFFFFFFFFFFFFFFn; 0B101n; 0o1_7n; 1")
+    let tree = parse(bytes, Options {})?
+    let values: Vec<str> = []
+    for i in 0..tree.nodes().len() {
+        if tree.big_int(std.arena.Ordinal.of(i)) is .Some(value) { values.push(value.to_str()) }
+    }
+    assert std.text.join(values, " ") == "0 1000 295147905179352825855 5 15"
+}

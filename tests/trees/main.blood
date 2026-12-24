@@ -1,0 +1,204 @@
+namespace lava.trees
+
+// The first word of what `Show` prints is the name of the variant.
+priv fn kind_name(data: lava.Node.Data) -> str {
+    "$data".split(" ")[0].replace("Data.", "")
+}
+
+/// A name of `std.Enum` as the references spell it: `AsyncGenerator` for `async_generator`.
+pub fn camel(name: str) -> str {
+    std.text.join(["${word[..1].upper()}${word[1..]}" for word in name.split("_")], "")
+}
+
+priv fn flags(is_computed: bool, is_shorthand: bool) -> str {
+    let computed = if is_computed { " computed" } else { "" }
+    let shorthand = if is_shorthand { " shorthand" } else { "" }
+    "$computed$shorthand"
+}
+
+priv fn detail(data: lava.Node.Data) -> str {
+    match data {
+        .Unary { operator, .. }
+        | .Binary { operator, .. }
+        | .Logical { operator, .. }
+        | .Assignment { operator, .. } => " ${operator.name()}",
+        .Update { operator, is_prefix, .. } => {
+            let place = if is_prefix { " prefix" } else { "" }
+            "$place ${operator.name()}"
+        },
+        .Member { is_optional, .. }
+        | .Index { is_optional, .. }
+        | .Call { is_optional, .. } => if is_optional { " optional" } else { "" },
+        .Reference { access, .. } => if access == .Read { "" } else { " ${access.name()}" },
+        .Labeled { is_used, .. } => word("used", is_used),
+        .Variables { kind, .. } => " ${camel(kind.name())}",
+        .Property { is_computed, is_shorthand, .. }
+        | .PatternProperty { is_computed, is_shorthand, .. } => flags(is_computed, is_shorthand),
+        .ObjectMethod { kind, is_computed, .. } => " ${camel(kind.name())}${flags(is_computed, false)}",
+        .Method { kind, is_computed, is_static, .. } => {
+            let place = if is_static { " static" } else { "" }
+            " ${camel(kind.name())}${flags(is_computed, false)}$place"
+        },
+        .Field { is_computed, is_static, is_accessor, .. } => {
+            let place = if is_static { " static" } else { "" }
+            let accessor = if is_accessor { " accessor" } else { "" }
+            "${flags(is_computed, false)}$place$accessor"
+        },
+        .Signature { kind, .. } => " ${camel(kind.name())}",
+        .Yield { is_delegate, .. } => if is_delegate { " delegate" } else { "" },
+        .ImportCall { phase, .. } => " ${camel(phase.name())}",
+        .Import { phase, is_type, .. } => " ${camel(phase.name())}${word("type", is_type)}",
+        _ => type_detail(data),
+    }
+}
+
+priv fn word(name: str, is_set: bool) -> str {
+    if is_set { " $name" } else { "" }
+}
+
+priv fn modifier_words(words: lava.TypeModifiers) -> str {
+    let access = match words.accessibility {
+        .None => "",
+        .Public => " public",
+        .Private => " private",
+        .Protected => " protected",
+    }
+    let first = "$access${word("readonly", words.is_readonly)}${word("override", words.is_override)}"
+    let second = "${word("abstract", words.is_abstract)}${word("declare", words.is_declare)}"
+    "$first$second${word("in", words.is_in)}${word("out", words.is_out)}${word("const", words.is_const)}"
+}
+
+priv fn mapped(name: str, mark: lava.MappedMark) -> str {
+    match mark {
+        .None => "",
+        .Plain => " $name",
+        .Plus => " +$name",
+        .Minus => " -$name",
+    }
+}
+
+priv fn type_detail(data: lava.Node.Data) -> str {
+    match data {
+        .Instantiation { types_start, .. } => " types $types_start",
+        .JsxOpening { is_self_closing, .. } => word("closed", is_self_closing),
+        .KeywordType { keyword } => " ${keyword.name()}",
+        .TypeOperator { operator, .. } => " ${operator.name()}",
+        .Typed { mark, .. } => "${word("optional", mark == .Optional)}${word("definite", mark == .Definite)}",
+        .TypeParameter { constraint, default, .. } =>
+            "${word("constraint", constraint is .Some(_))}${word("default", default is .Some(_))}",
+        .MappedKey { renamed, .. } => word("as", renamed is .Some(_)),
+        .MappedType { readonly, optional, .. } => "${mapped("readonly", readonly)}${mapped("optional", optional)}",
+        .TupleMember { is_optional, .. } => word("optional", is_optional),
+        .TypePredicate { is_asserts, .. } => word("asserts", is_asserts),
+        .FunctionType { is_constructor, is_abstract, .. } =>
+            "${word("constructor", is_constructor)}${word("abstract", is_abstract)}",
+        .CallSignature { is_constructor, .. } => word("constructor", is_constructor),
+        .IndexSignature { is_readonly, is_static, .. } =>
+            "${word("readonly", is_readonly)}${word("static", is_static)}",
+        .PropertySignature { is_computed, is_optional, is_readonly, .. } =>
+            "${word("computed", is_computed)}${word("optional", is_optional)}${word("readonly", is_readonly)}",
+        .MethodSignature { kind, is_computed, is_optional, is_static, .. } => {
+            let words = "${word("computed", is_computed)}${word("optional", is_optional)}${word("static", is_static)}"
+            " ${camel(kind.name())}$words"
+        },
+        .Enum { is_const, .. } => word("const", is_const),
+        .Namespace { kind, .. } => " ${camel(kind.name())}",
+        .Modified { modifiers, .. } => modifier_words(modifiers),
+        .ImportSpecifier { is_type, .. }
+        | .ExportSpecifier { is_type, .. }
+        | .ExportNames { is_type, .. }
+        | .ExportAll { is_type, .. }
+        | .ImportEquals { is_type, .. } => if is_type { " type" } else { "" },
+        .RegExp { flags_start } => " flags $flags_start",
+        _ => "",
+    }
+}
+
+/// Two digits for each byte.
+pub fn hex(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for byte in bytes { out.push_hex(byte.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// The bits of a number, and the bytes of a text with an escape.
+priv fn value(tree: lava.Tree, source: [u8], id: lava.NodeId) -> str {
+    let bytes = match tree.node(id).data {
+        .Number { value } => {
+            let bits: Vec<u8> = []
+            bits.push_hex(value.to_f64().to_bits(), 16, .Lower)
+            std.text.from_utf8_lossy(bits.view_of())
+        },
+        .String { has_escape: true }
+        | .TemplateElement { has_escape: true, has_bad_escape: false } => hex(tree.text(id) ?? b""),
+        .Reference { has_escape: true, .. }
+        | .Binding { has_escape: true }
+        | .Name { has_escape: true }
+        | .PrivateName { has_escape: true }
+        | .Label { has_escape: true }
+        | .TypeName { has_escape: true } => return " escape",
+        _ => return "",
+    }
+    " <$bytes>"
+}
+
+// Adds the lines of a node, children first, and gives the number of its own.
+priv fn push_lines(tree: lava.Tree, id: lava.NodeId, source: [u8], mut lines: Vec<str>) -> u64 {
+    let children: Vec<lava.NodeId> = []
+    tree.children_into(id, mut children)
+    let numbers: Vec<str> = []
+    for child in children { numbers.push("${push_lines(tree, child, source, mut lines)}") }
+    let node = tree.node(id)
+    let ids = std.text.join(numbers, " ")
+    lines.push("${kind_name(node.data)} ${node.start} ${node.end} [$ids]${detail(node.data)}${value(tree, source, id)}")
+    lines.len() - 1
+}
+
+pub fn first_difference(source: [u8], options: lava.Options, expected: [str]) -> Option<str> {
+    let tree = lava.parse(source, options) catch { error => return .Some("${error.message(source)} at ${error.at}") }
+    let lines: Vec<str> = []
+    let _ = push_lines(tree, std.arena.Ordinal.of(tree.nodes().len() - 1), source, mut lines)
+    for one in tree.comments {
+        let place = if one.is_trailing { "after" } else { "before" }
+        lines.push("Comment ${one.kind.name()} ${one.start} ${one.end} $place ${one.attached_to}")
+    }
+    for i in 0..std.num.min(lines.len(), expected.len()) {
+        if lines[i] != expected[i] { return .Some("node $i: got ${lines[i]}, expected ${expected[i]}") }
+    }
+    let count = lines.len()
+    if count == expected.len() { .None } else { .Some("$count nodes and comments, expected ${expected.len()}") }
+}
+
+pub fn goal_of(name: str) -> lava.Goal {
+    if name == "Module" { .Module } else { .Script }
+}
+
+pub fn dialect_of(name: str) -> lava.Dialect {
+    match name {
+        "TypeScript" => .TypeScript,
+        "Declarations" => .Declarations,
+        _ => .JavaScript,
+    }
+}
+
+// By the end of the path: `.jsx` and `.tsx` have elements.
+pub fn options_of(path: str, goal: str, dialect: str) -> lava.Options {
+    lava.Options { goal: goal_of(goal), dialect: dialect_of(dialect), has_jsx: path.ends_with("x") }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let failed = false
+    for entry in std.sys.Fs.read_text("target/trees/list.txt")?.lines() {
+        let paths = entry.split(" ")
+        let source = std.sys.Fs.read(paths[0])?
+        let expected = std.sys.Fs.read_text(paths[1])?.lines()
+        let options = options_of(paths[0], paths[2], paths[3])
+        if first_difference(source, options, expected) is .Some(difference) {
+            failed = true
+            std.sys.Stdio.write_out("WRONG ${paths[0]}: $difference\n")?
+        } else {
+            std.sys.Stdio.write_out("same ${paths[0]}: ${expected.len()} nodes and comments\n")?
+        }
+    }
+    if failed { 1 } else { 0 }
+}

@@ -1,0 +1,21 @@
+namespace lava
+
+@derive(Copy)
+priv struct Scanned {
+    end: u32,
+    kind: Token.Kind,
+    needs_decoding: bool = false,
+    is_restricted: bool = false,
+}
+
+@inline(always)
+priv fn token_of(start: u64, scanned: Scanned, after_line_break: bool) -> Token {
+    Token {
+        start: start.to_u32(),
+        end: scanned.end,
+        kind: scanned.kind,
+        after_line_break,
+        needs_decoding: scanned.needs_decoding,
+        is_restricted: scanned.is_restricted,
+    }
+}

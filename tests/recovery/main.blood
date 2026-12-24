@@ -1,0 +1,74 @@
+namespace lava.recovery
+
+// Reads what `break.mjs` broke, as TypeScript and as JavaScript.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let (right, broken, errors, wrong) = (0u64, 0u64, 0u64, 0u64)
+    for source in std.sys.Fs.read_text("target/recovery/cases.txt")?.split("\0") {
+        for dialect in [lava.Dialect.TypeScript, lava.Dialect.JavaScript] {
+            let bytes = std.bytes.of_str(source)
+            let options = lava.Options { goal: .Module, dialect }
+            let first: Option<lava.Error> = (try lava.parse(bytes, options)).err()
+            let start = std.perf.now_ns()
+            let found = lava.parse_recovering(bytes, options)
+            let time = (std.perf.now_ns() - start) / 1000
+            let fault = fault_of(found, first, bytes.len())
+            // Of more than 20,000 microseconds nothing is by chance: the longest source takes 3,000.
+            if fault is .None && time > 20_000 { fault = .Some("it takes $time microseconds") }
+            let _ = lava.analyze_recovering(found.tree)
+            if first is .Some(_) { broken += 1 } else { right += 1 }
+            errors += found.errors.len()
+            let .Some(words) = fault else { continue }
+            wrong += 1
+            if wrong > 5 { continue }
+            let shown = source[..std.text.floor_char_boundary(source, 1000)]
+            std.sys.Stdio.write_out("WRONG $dialect: $words\n$shown\n\n")?
+        }
+    }
+    let more = count_more()?
+    std.sys.Stdio.write_out("$right right sources, $broken broken with $errors errors, $wrong wrong; ")?
+    std.sys.Stdio.write_out("of 6000 typos $more give more errors than TypeScript\n")?
+    if wrong == 0 && broken > 1000 && more < MOST_MORE { 0 } else { 1 }
+}
+
+// About what it was in December 2026, over three seeds.
+priv const MOST_MORE: u64 = 650
+
+// How many typos give more than the one error that TypeScript gives.
+priv fn count_more() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let more: u64 = 0
+    for source in std.sys.Fs.read_text("target/recovery/typos.txt")?.split("\0") {
+        let options = lava.Options { goal: .Module, dialect: .TypeScript }
+        if lava.parse_recovering(std.bytes.of_str(source), options).errors.len() > 1 { more += 1 }
+    }
+    more
+}
+
+// `first` is what `parse` says.
+priv fn fault_of(found: lava.Recovered, first: Option<lava.Error>, length: u64) -> Option<str> {
+    let errors = found.errors
+    // It may find the mistake earlier: `a.` at the end of a line before a `let`.
+    let has_first = if first is .Some(error) { errors.any({ one => one.at <= error.at }) } else { errors.len() == 0 }
+    if !has_first { return .Some("it misses the error of parse, or adds one") }
+    for i in 0..errors.len() {
+        let is_in_order = i == 0 || errors[i].at >= errors[i - 1].at
+        if errors[i].at.to_u64() > length || !is_in_order { return .Some("a place of an error") }
+    }
+    let tree = found.tree
+    let nodes = tree.nodes()
+    let parents: Vec<u32> = Vec.filled(nodes.len(), 0)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node.end < node.start { return .Some("a node that ends before its start: ${node.data}") }
+        let children: Vec<lava.NodeId> = []
+        tree.children_into(std.arena.Ordinal.of(i), mut children)
+        for child in children {
+            let inner = tree.node(child)
+            if child.index() >= i { return .Some("a child after its parent: ${node.data}") }
+            let is_inside = inner.start >= node.start && inner.end <= node.end
+            if !is_inside { return .Some("a child outside of its parent: ${node.data}") }
+            parents[child.index()] += 1
+        }
+    }
+    if parents.any({ count => count > 1 }) { return .Some("a node with two parents") }
+    .None
+}

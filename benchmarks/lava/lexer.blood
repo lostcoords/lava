@@ -1,0 +1,40 @@
+namespace lava.race.lexer
+
+@derive(Copy)
+priv struct Rescan {
+    start: u64,
+    is_regexp: bool,
+}
+
+priv fn rescan_of(line: str) -> Rescan fails { std.Malformed, std.Overflow } {
+    let parts = line.split(" ")
+    Rescan { start: std.num.parse_u64(parts[0])?, is_regexp: parts[1] == "R" }
+}
+
+priv fn lex(source: [u8], rescans: [Rescan]) -> u64 fails { lava.Error } {
+    let lexer = lava.Lexer.new(source, .Script)
+    let count: u64 = 0
+    let next: u64 = 0
+    loop {
+        let token = lexer.next()?
+        count += 1
+        if token.kind == .End { break }
+        if next < rescans.len() && rescans[next].start == token.start.to_u64() {
+            let _ = if rescans[next].is_regexp { lexer.rescan_regexp(token)? } else { lexer.rescan_template(token)? }
+            next += 1
+        }
+    }
+    assert next == rescans.len()
+    count
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, lava.Error }
+{
+    let args = std.os.args()
+    let source = std.sys.Fs.read(args[0])?
+    let rescans = [rescan_of(line)? for line in std.sys.Fs.read_text(args[1])?.lines() if !line.is_empty()]
+    std.sys.Stdio.write_out(lava.race.time("lex", { => lex(source, rescans)? }, { n => n })?)?
+    0
+}

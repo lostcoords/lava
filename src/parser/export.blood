@@ -1,0 +1,127 @@
+namespace lava
+
+// https://tc39.es/ecma262/#prod-ExportDeclaration
+// `decorators` are those before the word `export`, and `start` is where they start.
+priv fn parse_export(mut parser: Parser, start: u32, decorators: Option<ListId>) -> NodeId fails { Error } {
+    parser.tree.has_module_syntax = true
+    step(mut parser)?
+    if decorators is .Some(list) { return parse_decorated_export(mut parser, start, list)? }
+    if parser.is_typescript {
+        if parse_typed_export(mut parser, start)? is .Some(export) { return export }
+    }
+    match parser.token.kind {
+        .Star => parse_export_all(mut parser, start, false)?,
+        .LeftBrace => parse_export_names(mut parser, start, false)?,
+        .Default => parse_export_default(mut parser, start)?,
+        _ => {
+            let declaration = parse_statement(mut parser)?
+            check_exported(parser.tree, declaration)?
+            finish(mut parser, start, .ExportDeclaration { declaration })
+        },
+    }
+}
+
+priv fn parse_decorated_export(mut parser: Parser, start: u32, decorators: ListId) -> NodeId fails { Error } {
+    if eat(mut parser, .Default)? {
+        let value = end_decorated_class(mut parser, start, decorators, .Default)?
+        return finish(mut parser, start, .ExportDefault { value })
+    }
+    let declaration = end_decorated_class(mut parser, start, decorators, .Declaration)?
+    finish(mut parser, start, .ExportDeclaration { declaration })
+}
+
+priv fn check_exported(tree: Tree, declaration: NodeId) fails { Error } {
+    if !is_declaration(tree, declaration) {
+        fail Error { at: tree.node(declaration).start, kind: .InvalidExport }
+    }
+}
+
+priv fn parse_export_all(mut parser: Parser, start: u32, is_type: bool) -> NodeId fails { Error } {
+    step(mut parser)?
+    let name: Option<NodeId> = .None
+    if eat(mut parser, .As)? { name = .Some(parse_export_name(mut parser)?) }
+    expect(mut parser, .From)?
+    let source = parse_module_source(mut parser)?
+    end_statement(mut parser)?
+    finish(mut parser, start, .ExportAll { name, source, is_type })
+}
+
+priv fn parse_export_names(mut parser: Parser, start: u32, is_type: bool) -> NodeId fails { Error } {
+    let from = parser.pending.len()
+    // Without a source the names are references, so a string or a reserved word is wrong.
+    let not_local: Option<u32> = .None
+    step(mut parser)?
+    while parser.token.kind != .RightBrace {
+        let is_local = can_name(parser, parser.token.kind) && !is_strict_reserved(parser.token.kind)
+        if not_local is .None && !is_local { not_local = .Some(parser.token.start) }
+        let specifier = parse_export_specifier(mut parser)?
+        parser.pending.push(specifier)
+        if parser.token.kind != .RightBrace { expect(mut parser, .Comma)? }
+    }
+    step(mut parser)?
+    let specifiers = close_list(mut parser.tree, mut parser.pending, from)
+    let source: Option<NodeId> = .None
+    if eat(mut parser, .From)? {
+        source = .Some(parse_module_source(mut parser)?)
+    } else {
+        if not_local is .Some(at) { fail Error { at, kind: .ExportWithoutVariable } }
+        names_to_references(mut parser.tree, specifiers)
+    }
+    end_statement(mut parser)?
+    finish(mut parser, start, .ExportNames { specifiers, source, is_type })
+}
+
+priv fn parse_export_specifier(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    if word.kind == .Type && parser.is_typescript { return parse_typed_export_name(mut parser)? }
+    let local = parse_export_name(mut parser)?
+    let exported = if eat(mut parser, .As)? {
+        parse_export_name(mut parser)?
+    } else {
+        let data = parser.tree.node(local).data
+        push_node(mut parser.tree, word.start, word.end, data)
+    }
+    finish(mut parser, word.start, .ExportSpecifier { local, exported, is_type: false })
+}
+
+priv fn names_to_references(mut tree: Tree, specifiers: ListId) {
+    for i in 0..tree.list(specifiers).len() {
+        let specifier = tree.list(specifiers)[i]
+        let .ExportSpecifier { local, .. } = tree.node(specifier).data else { continue }
+        if tree.node(local).data is .Name { has_escape } {
+            // A module is strict, so nothing here is named `eval` or `arguments`.
+            set_node_data(mut tree, local, .Reference { has_escape, is_eval_or_arguments: false, access: .Read })
+        }
+    }
+}
+
+priv fn parse_export_default(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    step(mut parser)?
+    let word = parser.token
+    if parser.is_typescript {
+        if parse_typed_default(mut parser)? is .Some(value) {
+            return finish(mut parser, start, .ExportDefault { value })
+        }
+    }
+    let value = match word.kind {
+        .Function => parse_function(mut parser, .Default)?,
+        .Class => parse_class(mut parser, .Default)?,
+        .At => parse_decorated_class(mut parser, .Default)?,
+        .Async => {
+            step(mut parser)?
+            if parser.token.kind == .Function && !parser.token.after_line_break {
+                parse_function_from(mut parser, word.start, true, .Default)?
+            } else {
+                let expression = parse_after_async(mut parser, word, .Assignment, .Nothing)?
+                end_statement(mut parser)?
+                expression
+            }
+        },
+        _ => {
+            let expression = parse_expression<Fresh>(mut parser, .Assignment)?
+            end_statement(mut parser)?
+            expression
+        },
+    }
+    finish(mut parser, start, .ExportDefault { value })
+}

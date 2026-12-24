@@ -1,0 +1,212 @@
+namespace lava
+
+priv fn parse_variables(mut parser: Parser, kind: VariableKind) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    end_variables(mut parser, start, kind)?
+}
+
+priv fn end_variables(mut parser: Parser, start: u32, kind: VariableKind) -> NodeId fails { Error } {
+    let declarators = parse_declarators(mut parser, kind, .Nothing)?
+    if kind != .Var { parser.declares = true }
+    end_statement(mut parser)?
+    finish(mut parser, start, .Variables { declarators, kind })
+}
+
+// `let` is a name when no binding follows: `let = 1`, `let.a`.
+priv fn parse_let(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    advance(mut parser)?
+    if starts_binding(parser.token.kind) { return end_variables(mut parser, word.start, .Let)? }
+    end_let_name(mut parser, word)?
+}
+
+// https://tc39.es/ecma262/#prod-ExpressionStatement: `let` is a name here, but not before a `[`.
+priv fn parse_nested_let(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    advance(mut parser)?
+    if parser.token.kind == .LeftBracket { fail unexpected(parser) }
+    end_let_name(mut parser, word)?
+}
+
+priv fn end_let_name(mut parser: Parser, word: Token) -> NodeId fails { Error } {
+    let expression = parse_after_name(mut parser, word, .Sequence, .Nothing)?
+    end_expression(mut parser, word.start, expression)?
+}
+
+// The expression that starts with a word that was read as a keyword first.
+priv fn parse_after_name(mut parser: Parser, word: Token, least: Power, stop: Stop) -> NodeId fails { Error } {
+    let name = add_name(mut parser, word, .Reference)?
+    parse_operators(mut parser, least, stop, word.start, name)?
+}
+
+@inline
+priv fn starts_binding(kind: Token.Kind) -> bool {
+    is_identifier(kind) || kind is .LeftBracket | .LeftBrace
+}
+
+priv fn parse_declarators(mut parser: Parser, kind: VariableKind, stop: Stop) -> ListId fails { Error } {
+    let from = parser.pending.len()
+    let refused_let = parser.context.refuses_let
+    parser.context.refuses_let = kind != .Var
+    loop {
+        let declarator = parse_declarator(mut parser, kind, stop)?
+        parser.pending.push(declarator)
+        if !eat(mut parser, .Comma)? { break }
+    }
+    parser.context.refuses_let = refused_let
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+priv fn parse_declarator(mut parser: Parser, kind: VariableKind, stop: Stop) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let is_name = is_identifier(parser.token.kind)
+    if kind is .Using | .AwaitUsing && !is_name { fail unexpected(parser) }
+    let target = parse_binding(mut parser)?
+    if parser.is_typescript { target = parse_variable_type(mut parser, start, target, stop)? }
+    let value: Option<NodeId> = .None
+    if eat(mut parser, .Assign)? {
+        value = .Some(parse_expression<Fresh>(mut parser, .Assignment, stop)?)
+    } else if !(is_name && kind is .Var | .Let) && !(stop == .In && at_loop_word(parser)) && !parser.is_ambient {
+        refuse(mut parser, parser.last_end, .MissingValue)?
+    }
+    finish(mut parser, start, .Declarator { target, value })
+}
+
+// `stop` is `In` in the head of a `for`, where no `!` is allowed.
+priv fn parse_variable_type(mut parser: Parser, start: u32, target: NodeId, stop: Stop) -> NodeId fails { Error } {
+    if parser.token.kind == .Question { fail unexpected(parser) }
+    let typed = parse_annotation(mut parser, start, target)?
+    let is_wrong = match parser.tree.node(typed).data {
+        .Typed { mark: .Definite, annotation, .. } => annotation is .None
+            || parser.token.kind == .Assign
+            || parser.is_ambient
+            || stop == .In
+            || !(parser.tree.node(target).data is .Binding { .. }),
+        _ => false,
+    }
+    if is_wrong { fail Error { at: start, kind: .MarkOutOfPlace } }
+    typed
+}
+
+@inline
+priv fn at_loop_word(parser: Parser) -> bool { parser.token.kind is .Of | .In }
+
+// https://tc39.es/ecma262/#prod-BindingPattern
+@inline(always)
+priv fn parse_binding(mut parser: Parser) -> NodeId fails { Error } {
+    let is_plain = parser.token.kind == .Identifier && !parser.token.needs_decoding
+    if is_plain { leaf(mut parser, .Binding { has_escape: false })? } else { parse_rare_binding(mut parser)? }
+}
+
+@inline(never)
+priv fn parse_rare_binding(mut parser: Parser) -> NodeId fails { Error } {
+    match parser.token.kind {
+        .LeftBracket => parse_array_binding(mut parser)?,
+        .LeftBrace => parse_object_binding(mut parser)?,
+        _ if can_name(parser, parser.token.kind) => parse_name(mut parser, .Binding)?,
+        _ => fail not_a_name(parser.token.start, parser.token.kind),
+    }
+}
+
+// A binding with the value it has when none is given.
+priv fn parse_binding_item(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let target = parse_binding(mut parser)?
+    parse_default(mut parser, start, target)?
+}
+
+@inline
+priv fn parse_default(mut parser: Parser, start: u32, target: NodeId) -> NodeId fails { Error } {
+    if !eat(mut parser, .Assign)? { return target }
+    let value = parse_expression<Fresh>(mut parser, .Assignment)?
+    finish(mut parser, start, .Default { target, value })
+}
+
+priv fn parse_rest(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let target = parse_binding(mut parser)?
+    finish(mut parser, start, .Rest { target })
+}
+
+priv fn parse_array_binding(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    descend(mut parser)?
+    advance(mut parser)?
+    while parser.token.kind != .RightBracket {
+        let is_rest = parser.token.kind == .Ellipsis
+        let item = match parser.token.kind {
+            .Comma => finish(mut parser, parser.last_end, .Hole),
+            .Ellipsis => parse_rest(mut parser)?,
+            _ => parse_binding_item(mut parser)?,
+        }
+        parser.pending.push(item)
+        if is_rest || parser.token.kind == .RightBracket { break }
+        expect(mut parser, .Comma)?
+    }
+    expect(mut parser, .RightBracket)?
+    ascend(mut parser)
+    let elements = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .ArrayPattern { elements })
+}
+
+priv fn parse_object_binding(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    descend(mut parser)?
+    advance(mut parser)?
+    while parser.token.kind != .RightBrace {
+        let is_rest = parser.token.kind == .Ellipsis
+        let item = if is_rest { parse_object_rest(mut parser)? } else { parse_binding_property(mut parser)? }
+        parser.pending.push(item)
+        if is_rest || parser.token.kind == .RightBrace { break }
+        expect(mut parser, .Comma)?
+    }
+    expect(mut parser, .RightBrace)?
+    ascend(mut parser)
+    let properties = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .ObjectPattern { properties })
+}
+
+// https://tc39.es/ecma262/#prod-BindingRestProperty
+priv fn parse_object_rest(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let target = parse_name(mut parser, .Binding)?
+    finish(mut parser, start, .Rest { target })
+}
+
+priv fn parse_binding_property(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    let is_computed = word.kind == .LeftBracket
+    let key = parse_key(mut parser)?
+    if eat(mut parser, .Colon)? {
+        let value = parse_binding_item(mut parser)?
+        return finish(mut parser, word.start, .PatternProperty { key, value, is_computed, is_shorthand: false })
+    }
+    if !can_name(parser, word.kind) { fail unexpected(parser) }
+    let target = add_name(mut parser, word, .Binding)?
+    let value = parse_default(mut parser, word.start, target)?
+    finish(mut parser, word.start, .PatternProperty { key, value, is_computed, is_shorthand: true })
+}
+
+// https://tc39.es/ecma262/#prod-PropertyName
+priv fn parse_key(mut parser: Parser) -> NodeId fails { Error } {
+    if is_name(parser.token.kind) {
+        return leaf(mut parser, .Name { has_escape: parser.token.needs_decoding })?
+    }
+    match parser.token.kind {
+        .StringLiteral => parse_string(mut parser)?,
+        .NumberLiteral => parse_number(mut parser)?,
+        .BigIntLiteral => leaf(mut parser, .BigInt)?,
+        .LeftBracket => {
+            advance(mut parser)?
+            let key = parse_expression<Fresh>(mut parser, .Assignment)?
+            expect(mut parser, .RightBracket)?
+            key
+        },
+        _ => fail unexpected(parser),
+    }
+}

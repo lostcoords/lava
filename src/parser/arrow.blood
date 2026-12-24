@@ -1,0 +1,179 @@
+namespace lava
+
+// https://tc39.es/ecma262/#prod-CoverParenthesizedExpressionAndArrowParameterList
+priv fn parse_parenthesized(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    advance(mut parser)?
+    // Only parameters may be empty, end with a comma or have a rest.
+    let must_be_arrow = parser.token.kind == .RightParen
+    while parser.token.kind != .RightParen {
+        let is_rest = parser.token.kind == .Ellipsis
+        let item = if is_rest {
+            parse_arrow_rest(mut parser)?
+        } else {
+            parse_expression<Fresh>(mut parser, .Assignment)?
+        }
+        parser.pending.push(item)
+        must_be_arrow = is_rest
+        if is_rest || !eat(mut parser, .Comma)? { break }
+        must_be_arrow = parser.token.kind == .RightParen
+    }
+    expect(mut parser, .RightParen)?
+    if parser.token.kind == .Arrow { return end_signature(mut parser, start, from, .Normal)? }
+    if must_be_arrow { fail unexpected(parser) }
+    end_parenthesized(mut parser, start, from)
+}
+
+// Past the `)`. The expressions start at `from` in `pending`.
+priv fn end_parenthesized(mut parser: Parser, start: u32, from: u64) -> NodeId {
+    let expression = parser.pending[from]
+    let last = parser.pending[parser.pending.len() - 1]
+    if last != expression {
+        let (first, end) = (start_of(parser.tree, expression), parser.tree.node(last).end)
+        let expressions = close_list(mut parser.tree, mut parser.pending, from)
+        expression = push_node(mut parser.tree, first, end, .Sequence { expressions })
+    } else {
+        parser.pending.truncate(from)
+    }
+    finish(mut parser, start, .Parenthesized { expression })
+}
+
+// Its names are parameters, also inside `let a = (...let) => b`, which may not declare a `let` itself.
+priv fn parse_arrow_rest(mut parser: Parser) -> NodeId fails { Error } {
+    let refuses = parser.context.refuses_let
+    parser.context.refuses_let = false
+    let rest = parse_rest(mut parser)?
+    parser.context.refuses_let = refuses
+    rest
+}
+
+// Turns the expressions between the parentheses into parameters.
+priv fn end_signature(mut parser: Parser, start: u32, from: u64, kind: FunctionKind) -> NodeId fails { Error } {
+    if parser.last_suspension is .Some(at) && at >= start { fail Error { at, kind: .SuspensionInParameters } }
+    if kind == .Async { refuse_await_name(parser, start)? }
+    for i in from..parser.pending.len() {
+        let item = parser.pending[i]
+        if parser.is_typescript { to_parameter(mut parser, item)? } else { to_pattern(mut parser, item, .Binding)? }
+    }
+    let parameters = close_list(mut parser.tree, mut parser.pending, from)
+    let returns: Option<NodeId> = .None
+    if parser.is_typescript {
+        check_parameters(parser.tree, parameters)?
+        if parser.token.kind == .Colon { returns = .Some(parse_return_type(mut parser)?) }
+    }
+    finish(mut parser, start, .Signature { parameters, returns, kind })
+}
+
+// https://tc39.es/ecma262/#sec-async-arrow-function-definitions-static-semantics-early-errors
+priv fn refuse_await_name(parser: Parser, start: u32) fails { Error } {
+    if parser.last_await_name is .Some(at) && at >= start { fail Error { at, kind: .ReservedName } }
+}
+
+// At `=>`, after a name or a signature.
+priv fn parse_arrow_of(mut parser: Parser, start: u32, head: NodeId, stop: Stop) -> NodeId fails { Error } {
+    match data_of(parser.tree, head) {
+        .Signature { .. } => parse_arrow(mut parser, start, head, .Normal, stop)?,
+        .Reference { .. } => {
+            let signature = name_signature(mut parser, head, .Normal)?
+            parse_arrow(mut parser, start, signature, .Normal, stop)?
+        },
+        _ => fail unexpected(parser),
+    }
+}
+
+priv fn name_signature(mut parser: Parser, name: NodeId, kind: FunctionKind) -> NodeId fails { Error } {
+    set_access(mut parser, name, .Write)?
+    reference_to_binding(mut parser.tree, name)
+    let start = parser.tree.node(name).start
+    if kind == .Async { refuse_await_name(parser, start)? }
+    let end = parser.tree.node(name).end
+    let parameters = push_run(mut parser.tree, [name])
+    push_node(mut parser.tree, start, end, .Signature { parameters, returns: .None, kind })
+}
+
+priv fn parse_arrow(
+    mut parser: Parser,
+    start: u32,
+    signature: NodeId,
+    kind: FunctionKind,
+    stop: Stop,
+) -> NodeId fails { Error } {
+    if parser.token.after_line_break { fail unexpected(parser) }
+    let outer = parser.context
+    let last_suspension = parser.last_suspension
+    let last_await_name = parser.last_await_name
+    // https://tc39.es/ecma262/#sec-arrow-function-definitions: it has what the function around it has.
+    parser.context = Context {
+        has_new_target: outer.has_new_target,
+        has_super_property: outer.has_super_property,
+        has_super_call: outer.has_super_call,
+        refuses_arguments: outer.refuses_arguments,
+        ..context_of(kind, outer.is_strict)
+    }
+    advance(mut parser)?
+    let has_block = parser.token.kind == .LeftBrace
+    let body = if has_block {
+        parse_function_body(mut parser, signature, start)?
+    } else {
+        parse_expression<Fresh>(mut parser, .Assignment, stop)?
+    }
+    parser.context = outer
+    parser.last_suspension = last_suspension
+    parser.last_await_name = last_await_name
+    finish(mut parser, start, .Arrow { signature, body })
+}
+
+// `for (async of a)` ends here, `for (async of => a; ;)` does not.
+priv fn ends_loop_target(parser: Parser) -> bool fails { Error } {
+    parser.token.kind == .Of && byte_after(parser, parser.token.end)? != '='
+}
+
+// `async as T`, but not `async as => a`.
+priv fn at_cast(parser: Parser) -> bool fails { Error } {
+    parser.token.kind is .As | .Satisfies && byte_after(parser, parser.token.end)? != '='
+}
+
+// The expression after the word `async`: a function, an arrow, a call or the name.
+priv fn parse_after_async(mut parser: Parser, word: Token, least: Power, stop: Stop) -> NodeId fails { Error } {
+    if !parser.token.after_line_break {
+        if parser.token.kind == .Function {
+            let function = parse_function_from(mut parser, word.start, true, .Expression)?
+            return parse_operators(mut parser, least, stop, word.start, function)?
+        }
+        let starts_arrow = is_identifier(parser.token.kind) && !(parser.is_typescript && at_cast(parser)?)
+        if starts_arrow && least <= .Assignment && !ends_loop_target(parser)? {
+            let name = parse_name(mut parser, .Reference)?
+            if parser.token.kind != .Arrow { fail expected(parser, .Arrow) }
+            let signature = name_signature(mut parser, name, .Async)?
+            let arrow = parse_arrow(mut parser, word.start, signature, .Async, stop)?
+            return end_low_expression(mut parser, least, stop, word.start, arrow)?
+        }
+        if parser.is_typescript && least <= .Assignment {
+            if parser.token.kind == .LeftParen { return parse_cover(mut parser, .Some(word), least, stop)? }
+            if parser.token.kind == .Less {
+                let arrow = guess_generic_arrow(mut parser, word.start, .Async, stop)?
+                if arrow is .Some(found) {
+                    return end_low_expression(mut parser, least, stop, word.start, found)?
+                }
+            }
+        }
+    }
+    let has_arguments = parser.token.kind == .LeftParen && !parser.token.after_line_break
+    if !has_arguments {
+        let name = add_name(mut parser, word, .Reference)?
+        return parse_operators(mut parser, least, stop, word.start, name)?
+    }
+    let start = parser.token.start
+    let from = parser.pending.len()
+    parse_items(mut parser)?
+    if parser.token.kind == .Arrow && least <= .Assignment {
+        let signature = end_signature(mut parser, start, from, .Async)?
+        let arrow = parse_arrow(mut parser, word.start, signature, .Async, stop)?
+        return end_low_expression(mut parser, least, stop, word.start, arrow)?
+    }
+    let callee = add_name(mut parser, word, .Reference)?
+    let arguments = close_list(mut parser.tree, mut parser.pending, from)
+    let call = finish(mut parser, word.start, .Call { callee, arguments, is_optional: false })
+    parse_operators(mut parser, least, stop, word.start, call)?
+}

@@ -1,0 +1,140 @@
+/// The AST: a flat list of nodes, with access to children, literal values and module records.
+namespace lava
+
+/// The AST of one source text. Nodes are stored in one list, children before their parent. The tree borrows the source.
+pub struct Tree {
+    priv source: [u8],
+    priv nodes: Vec<Node>,
+    // Runs of ids. Each starts with its length, stored as an id. The run at 0 is empty.
+    priv lists: Vec<NodeId>,
+    /// In source order.
+    pub comments: Vec<Comment>,
+    priv texts: Texts = Texts {},
+    /// The `ImportCall` and `ImportMeta` nodes, ordered by their end offset.
+    pub import_expressions: Vec<NodeId> = [],
+    /// The dialect that the source was parsed as.
+    pub dialect: Dialect = .JavaScript,
+    /// True if the source uses syntax that only modules allow: `import` and `export` declarations, or, with
+    /// `Goal.Module`, `import.meta` or an `await` outside functions. Also true for `import a = require("b")` in a
+    /// TypeScript script, but not for `import a = b.c` alone.
+    pub has_module_syntax: bool = false,
+    /// True if top-level code is strict mode code.
+    pub is_strict: bool = false,
+}
+
+priv fn tree_with_capacity(source: [u8], nodes: u64, lists: u64) -> Tree {
+    // Only a constant that is read is checked in each build.
+    assert HAS_NODE_SIZE
+    let tree = Tree { source, nodes: Vec.with_capacity(nodes), lists: Vec.with_capacity(lists + 1), comments: [] }
+    tree.lists.push(node_id(0))
+    tree
+}
+
+@inline
+pub fn Tree.source(tree: Tree) -> [u8] from { tree } { tree.source }
+
+/// The `Program` node, which is the last node of the tree.
+@inline
+pub fn Tree.root(tree: Tree) -> NodeId { last_node(tree) }
+
+/// All nodes, children before their parent. A `NodeId` is an index into this slice.
+pub fn Tree.nodes(tree: Tree) -> [Node] { tree.nodes.view_of() }
+
+/// The node with this id. An id from another tree gives an unrelated node or traps.
+@inline
+pub fn Tree.node(tree: Tree, id: NodeId) -> view Node { tree.nodes[id.index()] }
+
+/// The storage of all lists. A `ListId` is the index of an entry that holds the length of the list, and the items
+/// follow that entry. `Tree.list` reads one list.
+pub fn Tree.lists(tree: Tree) -> [NodeId] { tree.lists.view_of() }
+
+/// The items of a list. An id from another tree gives unrelated items or traps.
+@inline
+pub fn Tree.list(tree: Tree, id: ListId) -> [NodeId] {
+    let from = id.index() + 1
+    let len = tree.lists[from - 1].index()
+    tree.lists[from..from + len]
+}
+
+/// A `Tree` without its borrowed source, for storage that cannot hold a view, such as a cache or a global.
+pub struct TreeParts {
+    priv nodes: Vec<Node>,
+    priv lists: Vec<NodeId>,
+    priv comments: Vec<Comment>,
+    priv texts: Texts,
+    priv import_expressions: Vec<NodeId>,
+    priv dialect: Dialect,
+    priv has_module_syntax: bool,
+    priv is_strict: bool,
+}
+
+/// Drops the view of the source. The lists are moved, not copied.
+pub fn Tree.into_parts(move tree: Tree) -> TreeParts {
+    let Tree {
+        nodes, lists, comments, texts, import_expressions, dialect, has_module_syntax, is_strict, ..
+    } = move tree
+    TreeParts { nodes, lists, comments, texts, import_expressions, dialect, has_module_syntax, is_strict }
+}
+
+/// Rebuilds a tree. `source` must be the text that the tree was parsed from; only its length is checked.
+pub fn Tree.from_parts(move parts: TreeParts, source: [u8]) -> Tree
+    requires parts.nodes.len() > 0 && parts.nodes[parts.nodes.len() - 1].end.to_u64() == source.len()
+{
+    let TreeParts {
+        nodes, lists, comments, texts, import_expressions, dialect, has_module_syntax, is_strict,
+    } = move parts
+    Tree { source, nodes, lists, comments, texts, import_expressions, dialect, has_module_syntax, is_strict }
+}
+
+@inline
+priv fn push_node(mut tree: Tree, start: u32, end: u32, data: Node.Data) -> NodeId {
+    let id = node_id(tree.nodes.len())
+    tree.nodes.push(Node { start, end, data })
+    id
+}
+
+// Gives a node another kind once the parser knows better, as when a name turns out to be a label.
+@inline
+priv fn set_node_data(mut tree: Tree, id: NodeId, data: Node.Data) {
+    tree.nodes[id.index()].data = data
+}
+
+priv fn set_node_start(mut tree: Tree, id: NodeId, start: u32) {
+    tree.nodes[id.index()].start = start
+}
+
+priv fn last_node(tree: Tree) -> NodeId { node_id(tree.nodes.len() - 1) }
+
+priv fn push_run(mut tree: Tree, items: [NodeId]) -> ListId {
+    if items.len() == 0 { return list_id(0) }
+    let id = list_id(tree.lists.len())
+    tree.lists.push(node_id(items.len()))
+    if items.len() <= 4 {
+        // Always four, as the count is hard to guess for the processor.
+        let last = items.len() - 1
+        for i in 0..4 { tree.lists.push(items[std.num.min(i, last)]) }
+        tree.lists.truncate(id.index() + 1 + items.len())
+        return id
+    }
+    for item in items { tree.lists.push(item) }
+    id
+}
+
+// A copy, for code that changes the tree while it looks at the node.
+@inline
+priv fn data_of(tree: Tree, id: NodeId) -> Node.Data {
+    tree.nodes[id.index()].data
+}
+
+priv fn start_of(tree: Tree, id: NodeId) -> u32 { tree.node(id).start }
+
+// Without its decorators and modifiers.
+priv fn bare_item(tree: Tree, id: NodeId) -> NodeId {
+    let item = id
+    loop {
+        match tree.node(item).data {
+            .Decorated { item: inner, .. } | .Modified { item: inner, .. } => item = inner,
+            _ => return item,
+        }
+    }
+}

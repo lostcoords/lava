@@ -1,0 +1,129 @@
+namespace lava
+
+// https://tc39.es/ecma262/#sec-for-statement
+priv fn parse_for(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    let is_await = parser.context.has_await && eat(mut parser, .Await)?
+    if is_await { note_await(mut parser) }
+    let head = parser.token.start
+    expect(mut parser, .LeftParen)?
+    if parser.token.kind == .Semicolon && !is_await { return end_for(mut parser, start, head, .None)? }
+    let word = parser.token
+    let init = parse_for_init(mut parser)?
+    if is_await && parser.token.kind != .Of { fail expected(parser, .Of) }
+    match parser.token.kind {
+        .In => {
+            refuse_using(parser.tree, init)?
+            check_loop_value(mut parser, init)?
+            let target = loop_target(mut parser, init)?
+            step(mut parser)?
+            let object = parse_expression<Fresh>(mut parser, .Sequence)?
+            expect(mut parser, .RightParen)?
+            let body = parse_loop_body(mut parser, start)?
+            finish(mut parser, start, .ForIn { target, object, body })
+        },
+        .Of => {
+            // https://tc39.es/ecma262/#prod-ForInOfStatement: neither `let` nor `async of` starts the target.
+            let is_async = !is_await && word.kind == .Async && parser.last_end == word.end
+            let is_let = word.kind == .Let && !(parser.tree.node(init).data is .Variables { .. })
+            if is_async || is_let || has_loop_value(parser.tree, init) { fail unexpected(parser) }
+            let target = loop_target(mut parser, init)?
+            step(mut parser)?
+            let iterable = parse_expression<Fresh>(mut parser, .Assignment)?
+            expect(mut parser, .RightParen)?
+            let body = parse_loop_body(mut parser, start)?
+            let data: Node.Data = if is_await {
+                .ForAwait { target, iterable, body }
+            } else {
+                .ForOf { target, iterable, body }
+            }
+            finish(mut parser, start, data)
+        },
+        _ => end_for(mut parser, start, head, .Some(init))?,
+    }
+}
+
+priv fn end_for(mut parser: Parser, start: u32, head: u32, init: Option<NodeId>) -> NodeId fails { Error } {
+    expect(mut parser, .Semicolon)?
+    let condition = parse_clause(mut parser, .Semicolon)?
+    let update = parse_clause(mut parser, .RightParen)?
+    let clauses = finish(mut parser, head, .ForClauses { init, condition, update })
+    let body = parse_loop_body(mut parser, start)?
+    let declares = init is .Some(id) && is_lexical(parser.tree, id)
+    finish(mut parser, start, .For { clauses, body, has_lexical_declaration: declares })
+}
+
+priv fn is_lexical(tree: Tree, init: NodeId) -> bool {
+    let .Variables { kind, .. } = tree.node(init).data else { return false }
+    kind != .Var
+}
+
+priv fn parse_clause(mut parser: Parser, end: Token.Kind) -> Option<NodeId> fails { Error } {
+    if eat(mut parser, end)? { return .None }
+    let clause = parse_expression<Fresh>(mut parser, .Sequence)?
+    expect(mut parser, end)?
+    .Some(clause)
+}
+
+priv fn parse_for_init(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    match word.kind {
+        .Var => parse_for_variables(mut parser, .Var)?,
+        .Const => parse_for_variables(mut parser, .Const)?,
+        .Let => {
+            step(mut parser)?
+            if starts_binding(parser.token.kind) { return end_for_variables(mut parser, word.start, .Let)? }
+            parse_after_name(mut parser, word, .Sequence, .In)?
+        },
+        .Using => {
+            step(mut parser)?
+            if starts_loop_resource(parser)? { return end_for_variables(mut parser, word.start, .Using)? }
+            parse_after_name(mut parser, word, .Sequence, .In)?
+        },
+        .Await if parser.context.has_await => {
+            let expression = parse_unless_await_using(mut parser, .In)?
+            if expression is .Some(init) { return init }
+            end_for_variables(mut parser, word.start, .AwaitUsing)?
+        },
+        _ => parse_expression<Fresh>(mut parser, .Sequence, .In)?,
+    }
+}
+
+priv fn parse_for_variables(mut parser: Parser, kind: VariableKind) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    end_for_variables(mut parser, start, kind)?
+}
+
+priv fn end_for_variables(mut parser: Parser, start: u32, kind: VariableKind) -> NodeId fails { Error } {
+    let declarators = parse_declarators(mut parser, kind, .In)?
+    finish(mut parser, start, .Variables { declarators, kind })
+}
+
+// What `in` or `of` gives its values to: one binding without a value, or a target.
+priv fn loop_target(mut parser: Parser, target: NodeId) -> NodeId fails { Error } {
+    let .Variables { declarators, .. } = parser.tree.node(target).data else {
+        to_target(mut parser, without_casts(parser.tree, target))?
+        return target
+    }
+    let list = parser.tree.list(declarators)
+    if list.len() != 1 { fail unexpected(parser) }
+    target
+}
+
+priv fn has_loop_value(tree: Tree, init: NodeId) -> bool {
+    let .Variables { declarators, .. } = tree.node(init).data else { return false }
+    tree.node(tree.list(declarators)[0]).data is .Declarator { value: .Some(_), .. }
+}
+
+// https://tc39.es/ecma262/#sec-initializers-in-forin-statement-heads: `for (var a = 1 in b)` in sloppy code.
+priv fn check_loop_value(mut parser: Parser, init: NodeId) fails { Error } {
+    if !has_loop_value(parser.tree, init) { return }
+    let node = parser.tree.node(init).clone()
+    let .Variables { declarators, kind } = node.data else { return }
+    let .Declarator { target, .. } = parser.tree.node(parser.tree.list(declarators)[0]).data else { return }
+    let is_plain = kind == .Var && parser.tree.node(target).data is .Binding { .. }
+    if !is_plain { fail unexpected(parser) }
+    need_sloppy(mut parser, node.start)?
+}

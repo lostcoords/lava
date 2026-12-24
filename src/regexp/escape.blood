@@ -1,0 +1,175 @@
+namespace lava
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum EscapePlace { Atom, Class }
+
+// At `\`. https://tc39.es/ecma262/#prod-AtomEscape and #prod-ClassEscape, and those of Annex B.
+priv fn parse_escape(mut parser: PatternParser, place: EscapePlace) -> Piece.Data fails { Error } {
+    let start = parser.at
+    let is_plain = parser.mode == .Plain
+    parser.at += 1
+    if parser.at >= parser.end { fail pattern_error(.LoneBackslash, start) }
+    let c = peek(parser)
+    match c {
+        'd' => take_class_escape(mut parser, .Digit),
+        'D' => take_class_escape(mut parser, .NotDigit),
+        's' => take_class_escape(mut parser, .Space),
+        'S' => take_class_escape(mut parser, .NotSpace),
+        'w' => take_class_escape(mut parser, .Word),
+        'W' => take_class_escape(mut parser, .NotWord),
+        'f' => take_character(mut parser, 0x0C),
+        'n' => take_character(mut parser, '\n'),
+        'r' => take_character(mut parser, '\r'),
+        't' => take_character(mut parser, '\t'),
+        'v' => take_character(mut parser, 0x0B),
+        // Outside a class it is a boundary, and `parse_term` takes it.
+        'b' => take_character(mut parser, 0x08),
+        '-' if place == .Class => take_character(mut parser, '-'),
+        'p' | 'P' if !is_plain => parse_unicode_property(mut parser, start)?,
+        'k' => {
+            // https://tc39.es/ecma262/#sec-parsepattern: without `u`, `\k` is a `k` when no group has a name.
+            if is_plain && !count_groups(mut parser).has_names { return take_character(mut parser, 'k') }
+            if place == .Class { fail pattern_error(.InvalidEscape, start) }
+            parser.at += 1
+            let name = parser.at + 1
+            let text = take_group_name(mut parser)?
+            parser.uses.push(NamedUse { at: name.to_u32(), text: move text })
+            .NamedReference { name: name.to_u32() }
+        },
+        'c' => {
+            let next = peek_at(parser, 1)
+            let is_letter = std.text.is_ascii_alpha(next)
+            if is_letter || (is_plain && place == .Class && (next == '_' || std.text.is_ascii_digit(next))) {
+                parser.at += 2
+                return .Character { value: (next & 0x1F).to_u32() }
+            }
+            if !is_plain { fail pattern_error(.InvalidEscape, start) }
+            // https://tc39.es/ecma262/#prod-annexB-ExtendedAtom: the backslash alone.
+            .Character { value: '\\' }
+        },
+        'x' => {
+            let .Some(value) = hex_digits(parser.source, parser.at + 1, 2) else {
+                return take_identity(mut parser, start)?
+            }
+            parser.at += 3
+            .Character { value }
+        },
+        'u' => {
+            let .Some(escape) = pattern_unicode_escape(parser, parser.at, !is_plain) else {
+                return take_identity(mut parser, start)?
+            }
+            parser.at += escape.len
+            .Character { value: escape.value }
+        },
+        _ if std.text.is_ascii_digit(c) => parse_digits(mut parser, start, place)?,
+        _ => take_identity(mut parser, start)?,
+    }
+}
+
+@inline
+priv fn take_character(mut parser: PatternParser, value: u32) -> Piece.Data {
+    parser.at += 1
+    .Character { value }
+}
+
+@inline
+priv fn take_class_escape(mut parser: PatternParser, kind: ClassKind) -> Piece.Data {
+    parser.at += 1
+    .ClassEscape { kind }
+}
+
+// https://tc39.es/ecma262/#prod-DecimalEscape, else https://tc39.es/ecma262/#prod-LegacyOctalEscapeSequence
+priv fn parse_digits(mut parser: PatternParser, start: u64, place: EscapePlace) -> Piece.Data fails { Error } {
+    let digits = parser.at
+    let c = peek(parser)
+    let is_null = c == '0' && !std.text.is_ascii_digit(peek_at(parser, 1))
+    if is_null { return take_character(mut parser, 0) }
+    if c != '0' && place == .Atom {
+        let index = take_number(mut parser) ?? 0
+        if index <= count_groups(mut parser).count.to_u64() { return .Reference { index: index.to_u32() } }
+        parser.at = digits
+        if parser.mode != .Plain { fail pattern_error(.UnknownGroup, start) }
+    }
+    if parser.mode != .Plain { fail pattern_error(.InvalidEscape, start) }
+    if c >= '8' { return take_character(mut parser, c.to_u32()) }
+    let escape = octal_escape(parser.source, digits)
+    parser.at += escape.len
+    .Character { value: escape.value }
+}
+
+// https://tc39.es/ecma262/#prod-IdentityEscape
+priv fn take_identity(mut parser: PatternParser, start: u64) -> Piece.Data fails { Error } {
+    let c = peek(parser)
+    if parser.mode != .Plain && !is_syntax_character(c) { fail pattern_error(.InvalidEscape, start) }
+    .Character { value: take_unit(mut parser) }
+}
+
+priv fn is_syntax_character(c: u8) -> bool {
+    c is '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/'
+}
+
+// At the `u`. With `joins`, `\u{...}` is one too, and two halves of a pair are one character.
+priv fn pattern_unicode_escape(parser: PatternParser, at: u64, joins: bool) -> Option<Escape> {
+    if !joins && byte_at(parser.source, at + 1) == '{' { return .None }
+    let first = unicode_escape(parser.source, at)?
+    let is_high = first.value >= 0xD800 && first.value <= 0xDBFF && first.len == 5
+    if !joins || !is_high || byte_at(parser.source, at + 5) != '\\' { return .Some(first) }
+    let .Some(second) = unicode_escape(parser.source, at + 6) else { return .Some(first) }
+    if second.len != 5 || second.value < 0xDC00 || second.value > 0xDFFF { return .Some(first) }
+    let value = std.utf16.surrogate_scalar(first.value.to_u16(), second.value.to_u16())
+    .Some(Escape { value, len: 11 })
+}
+
+// At the `p` or `P`. https://tc39.es/ecma262/#prod-UnicodePropertyValueExpression
+priv fn parse_unicode_property(mut parser: PatternParser, start: u64) -> Piece.Data fails { Error } {
+    let is_negative = peek(parser) == 'P'
+    parser.at += 1
+    if !skip(mut parser, '{') { fail pattern_error(.InvalidProperty, start) }
+    let name = parser.at
+    let split: Option<u64> = .None
+    while peek(parser) != '}' {
+        if is_done(parser) { fail pattern_error(.InvalidProperty, start) }
+        if peek(parser) == '=' && split is .None { split = .Some(parser.at) }
+        parser.at += 1
+    }
+    let source = parser.source
+    let has_strings = false
+    if split is .Some(equals) {
+        if !is_property_value(source[name..equals], source[equals + 1..parser.at]) {
+            fail pattern_error(.InvalidProperty, start)
+        }
+    } else {
+        let text = source[name..parser.at]
+        has_strings = parser.mode == .Sets && has_name(STRING_PROPERTIES, text)
+        if !has_strings && !has_name(BINARY_PROPERTIES, text) && !has_name(CATEGORIES, text) {
+            fail pattern_error(.InvalidProperty, start)
+        }
+        if has_strings && is_negative { fail pattern_error(.NegatedStrings, start) }
+    }
+    parser.at += 1
+    let value: Option<std.NonMaxU32> = .None
+    if split is .Some(equals) { value = std.NonMaxU32.new((equals + 1).to_u32()) }
+    .Property { name: name.to_u32(), value, is_negative, has_strings }
+}
+
+// https://tc39.es/ecma262/#table-nonbinary-unicode-properties
+priv fn is_property_value(name: [u8], value: [u8]) -> bool {
+    if name == b"General_Category" || name == b"gc" { return has_name(CATEGORIES, value) }
+    let is_script = name == b"Script" || name == b"sc" || name == b"Script_Extensions" || name == b"scx"
+    is_script && has_name(SCRIPTS, value)
+}
+
+// Each line has a space before and after each name.
+priv fn has_name(lines: [str], name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    for c in name {
+        if !WORD_BYTES.contains(c) || c == '$' { return false }
+    }
+    let wanted = std.bytes.Bytes.new()
+    wanted.push_byte(' ')
+    wanted.push_bytes(name)
+    wanted.push_byte(' ')
+    let text = wanted.to_str() catch { std.Malformed { .. } => return false }
+    lines.any { line => line.contains(text) }
+}

@@ -1,0 +1,58 @@
+namespace lava
+
+// In `Name.symbol`, for a name that is exported.
+priv const EXPORTED: u32 = std.u32.MAX
+
+// https://tc39.es/ecma262/#sec-module-semantics-static-semantics-early-errors, when every scope is closed.
+priv fn check_exports(mut binder: Binder, tree: Tree) {
+    let i = binder.exports.len()
+    while i > 0 {
+        i -= 1
+        let id = binder.exports[i]
+        match data_of(tree, id) {
+            .ExportNames { specifiers, .. } => for specifier in tree.list(specifiers) {
+                let .ExportSpecifier { local, exported, .. } = data_of(tree, specifier) else { continue }
+                check_local(mut binder, tree, local)
+                add_export(mut binder, tree, exported)
+            },
+            .ExportAll { name: .Some(name), .. } => add_export(mut binder, tree, name),
+            .ExportDefault { .. } => {
+                let name = intern_other(mut binder.names, binder.source, b"default")
+                note_export(mut binder, name, start_of(tree, id))
+            },
+            .ExportDeclaration { declaration } => export_declared(mut binder, tree, declaration),
+            _ => (),
+        }
+    }
+}
+
+// With a source, `local` is a name of the other module and has no link.
+priv fn check_local(mut binder: Binder, tree: Tree, local: NodeId) {
+    let link = binder.links[local.index()]
+    if link == NO_LINK || binder.references[link.to_u64()].symbol is .Some(_) { return }
+    report(mut binder, .UndeclaredExport, start_of(tree, local))
+}
+
+priv fn add_export(mut binder: Binder, tree: Tree, id: NodeId) {
+    let name = intern_other(mut binder.names, binder.source, tree.text(id) ?? b"")
+    note_export(mut binder, name, start_of(tree, id))
+}
+
+priv fn note_export(mut binder: Binder, name: NameId, at: u32) {
+    if binder.names.all[name.raw.to_u64()].symbol == EXPORTED { report(mut binder, .DuplicateExport, at) }
+    binder.names.all[name.raw.to_u64()].symbol = EXPORTED
+}
+
+// A name that belongs to the module can not be declared deeper in the declaration than its own patterns.
+priv fn export_declared(mut binder: Binder, tree: Tree, declaration: NodeId) {
+    let start = start_of(tree, declaration)
+    let end = declaration.index() + 1
+    let first = end
+    while first > 0 && tree.nodes()[first - 1].start >= start { first -= 1 }
+    for index in first..end {
+        if !(tree.nodes()[index].data is .Binding { .. }) { continue }
+        let link = binder.links[index].to_u64()
+        let symbol = binder.symbols[link]
+        if symbol.scope.index() == 0 { note_export(mut binder, symbol.name, tree.nodes()[index].start) }
+    }
+}

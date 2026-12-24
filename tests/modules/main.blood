@@ -1,0 +1,83 @@
+namespace lava.modules
+
+// Files with an error that the checker of TypeScript finds and lava finds while it parses.
+priv const KNOWN_REFUSED: u64 = 10
+
+priv fn word(is_type: bool) -> str { if is_type { " type" } else { "" } }
+
+priv fn lines_of(source: [u8], options: lava.Options) -> Vec<str> fails { lava.Error } {
+    let tree = lava.parse(source, options)?
+    let record = tree.module_record()
+    let lines: Vec<str> = []
+    for one in record.requests {
+        lines.push("request ${lava.trees.hex(tree.text(one.specifier) ?? b"")} ${one.phase.name()}${word(one.is_type)}")
+    }
+    for one in record.imports {
+        let from = lava.trees.hex(tree.text(one.specifier) ?? b"")
+        let local = lava.trees.hex(tree.text(one.local) ?? b"")
+        lines.push("import $from ${imported(tree, one.name)} as $local${word(one.is_type)}")
+    }
+    for one in record.exports {
+        let name = match one.name {
+            .Star => "-",
+            .Default => lava.trees.hex(b"default"),
+            .Name { id } => lava.trees.hex(tree.text(id) ?? b""),
+        }
+        let target = match one.from {
+            .Local { name: .Some(id) } => "local ${lava.trees.hex(tree.text(id) ?? b"")}",
+            .Local { name: .None } => "local ",
+            .Module { specifier, name: import } => {
+                let kind = if one.name is .Star { "star" } else { imported(tree, import) }
+                "from ${lava.trees.hex(tree.text(specifier) ?? b"")} $kind"
+            },
+        }
+        lines.push("export $name $target${word(one.is_type)}")
+    }
+    for id in tree.import_expressions {
+        let node = tree.node(id)
+        lines.push("${if node.data is .ImportMeta { "meta" } else { "call" }} ${node.start}")
+    }
+    lines
+}
+
+priv fn imported(tree: lava.Tree, name: lava.ImportName) -> str {
+    match name {
+        .Default => "default",
+        .Namespace => "namespace",
+        .Source => "source",
+        .Name { id } => "name ${lava.trees.hex(tree.text(id) ?? b"")}",
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let (count, wrong, refused) = (0u64, 0u64, 0u64)
+    for line in std.sys.Fs.read_text("target/modules/list.txt")?.lines() {
+        let parts = line.split(" ")
+        let options = lava.trees.options_of(parts[0], parts[1], parts[2])
+        let expected = std.sys.Fs.read_text(parts[3])?
+        let source = std.sys.Fs.read(parts[0])?
+        // `tests/typescript.sh` judges what is refused.
+        let got = lines_of(source, options) catch {
+            lava.Error { .. } => {
+                refused += 1
+                continue
+            }
+        }
+        count += 1
+        let text = std.text.join(got, "\n")
+        if text == expected { continue }
+        wrong += 1
+        if wrong > 12 { continue }
+        let known = expected.lines()
+        for i in 0..std.num.max(got.len(), known.len()) {
+            let a = got.get(i) ?? "nothing"
+            let b = known.get(i) ?? "nothing"
+            if a != b {
+                std.sys.Stdio.write_out("WRONG ${parts[0]}: got $a, expected $b\n")?
+                break
+            }
+        }
+    }
+    std.sys.Stdio.write_out("$count modules, $wrong wrong, $refused refused\n")?
+    if wrong == 0 && refused == KNOWN_REFUSED { 0 } else { 1 }
+}

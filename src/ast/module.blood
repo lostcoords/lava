@@ -1,0 +1,222 @@
+namespace lava
+
+/// The imports and exports of a module, modeled on the import and export entries of ECMA-262:
+/// https://tc39.es/ecma262/#table-additional-fields-of-source-text-module-records. `Tree.text` returns the text of each
+/// name and specifier. `import()` and `import.meta` are in `Tree.import_expressions`. The TypeScript forms
+/// `import a = require("b")`, `export import a = b` and `export = a` are not recorded.
+pub struct ModuleRecord {
+    /// One per `import ... from`, `import "a"` and `export ... from` statement, in source order.
+    pub requests: Vec<ModuleRequest> = [],
+    /// One per local name that an `import` statement binds.
+    pub imports: Vec<ImportEntry> = [],
+    /// One per exported name in each `export` statement, and one per `export *`. Overloads of an exported TypeScript
+    /// function have one entry each.
+    pub exports: Vec<ExportEntry> = [],
+}
+
+@derive(Copy)
+pub struct ModuleRequest {
+    pub statement: NodeId,
+    /// The `String` node of the module specifier, as `"a"` in `import "a"`.
+    pub specifier: NodeId,
+    pub phase: ImportPhase,
+    /// True for `import type` and `export type` statements. A `type` before a single name, as in
+    /// `import { type a } from "b"`, only sets `ImportEntry.is_type`.
+    pub is_type: bool,
+}
+
+@derive(Copy)
+pub struct ImportEntry {
+    pub statement: NodeId,
+    pub specifier: NodeId,
+    pub name: ImportName,
+    /// The `Binding` of the imported name in this module.
+    pub local: NodeId,
+    pub is_type: bool,
+}
+
+/// The part of the other module that an import or re-export refers to.
+@derive(Copy)
+pub enum ImportName {
+    Default,
+    Namespace,
+    /// The module source object of `import source a from "b"`.
+    Source,
+    Name { id: NodeId },
+}
+
+@derive(Copy)
+pub struct ExportEntry {
+    pub statement: NodeId,
+    pub name: ExportName,
+    pub from: ExportSource,
+    pub is_type: bool,
+}
+
+/// The name under which other modules import the value.
+@derive(Copy)
+pub enum ExportName {
+    Default,
+    /// `export * from "a"`: every export of the other module except `default`.
+    Star,
+    Name { id: NodeId },
+}
+
+@derive(Copy)
+pub enum ExportSource {
+    /// A variable of this module. `name` is `.None` for `export default` of an expression or of an unnamed declaration.
+    Local { name: Option<NodeId> },
+    /// A re-export: `export ... from`, or an imported name that is exported again, as in
+    /// `import { a } from "b"; export { a }`.
+    Module { specifier: NodeId, name: ImportName },
+}
+
+/// Collects the imports and exports of a tree that was parsed with `Goal.Module`. For other goals the record is empty.
+/// Only top-level statements are read.
+pub fn Tree.module_record(tree: Tree) -> ModuleRecord {
+    let record = ModuleRecord {}
+    let root = tree.nodes[tree.nodes.len() - 1].data
+    let .Program { body, .. } = root else { return record }
+    let has_local_names = false
+    for id in tree.list(body) {
+        add_module_item(mut record, tree, id)
+        has_local_names = has_local_names || tree.node(id).data is .ExportNames { source: .None, .. }
+    }
+    if has_local_names && record.imports.len() > 0 { link_exports(mut record, tree) }
+    record
+}
+
+priv fn add_module_item(mut record: ModuleRecord, tree: Tree, statement: NodeId) {
+    match tree.node(statement).data {
+        .Import { specifiers, source, phase, is_type } => {
+            let specifier = add_request(mut record, tree, statement, source, phase, is_type)
+            for id in tree.list(specifiers) {
+                let (name, local, is_one_type) = match tree.node(id).data {
+                    .ImportDefault { local } if phase is .Source => (ImportName.Source, local, false),
+                    .ImportDefault { local } => (ImportName.Default, local, false),
+                    .ImportNamespace { local } => (ImportName.Namespace, local, false),
+                    .ImportSpecifier { imported, local, is_type } => (ImportName.Name { id: imported }, local, is_type),
+                    _ => continue,
+                }
+                record.imports.push(ImportEntry { statement, specifier, name, local, is_type: is_type || is_one_type })
+            }
+        },
+        .ExportAll { name, source, is_type } => {
+            let specifier = add_request(mut record, tree, statement, source, .Evaluation, is_type)
+            let exported: ExportName = if name is .Some(id) { .Name { id } } else { .Star }
+            let from: ExportSource = .Module { specifier, name: .Namespace }
+            record.exports.push(ExportEntry { statement, name: exported, from, is_type })
+        },
+        .ExportNames { specifiers, source, is_type } => {
+            let other: Option<NodeId> = .None
+            if source is .Some(id) {
+                other = .Some(add_request(mut record, tree, statement, id, .Evaluation, is_type))
+            }
+            for id in tree.list(specifiers) {
+                let .ExportSpecifier { local, exported, is_type: is_one_type } = tree.node(id).data else { continue }
+                let from: ExportSource = if other is .Some(specifier) {
+                    .Module { specifier, name: .Name { id: local } }
+                } else {
+                    .Local { name: .Some(local) }
+                }
+                record.exports.push(
+                    ExportEntry { statement, name: .Name { id: exported }, from, is_type: is_type || is_one_type },
+                )
+            }
+        },
+        .ExportDefault { value } => {
+            let (name, is_type) = match tree.node(bare_item(tree, value)).data {
+                .FunctionDeclaration { name, .. }
+                | .ClassDeclaration { name, .. }
+                | .FunctionOverload { name, .. } => (name, false),
+                .Interface { name, .. } => (Option.Some(name), true),
+                _ => (Option<NodeId>.None, false),
+            }
+            record.exports.push(ExportEntry { statement, name: .Default, from: .Local { name }, is_type })
+        },
+        .ExportDeclaration { declaration } => add_declared(mut record, tree, statement, bare_item(tree, declaration)),
+        _ => (),
+    }
+}
+
+priv fn add_request(
+    mut record: ModuleRecord,
+    tree: Tree,
+    statement: NodeId,
+    source: NodeId,
+    phase: ImportPhase,
+    is_type: bool,
+) -> NodeId {
+    let specifier = if tree.node(source).data is .ModuleSource { value, .. } { value } else { source }
+    record.requests.push(ModuleRequest { statement, specifier, phase, is_type })
+    specifier
+}
+
+priv fn add_declared(mut record: ModuleRecord, tree: Tree, statement: NodeId, declaration: NodeId) {
+    let (names, is_type) = declared_names(tree, declaration)
+    for id in names {
+        record.exports.push(ExportEntry { statement, name: .Name { id }, from: .Local { name: .Some(id) }, is_type })
+    }
+}
+
+// The names that a declaration makes, and whether they are only types.
+priv fn declared_names(tree: Tree, declaration: NodeId) -> (Vec<NodeId>, bool) {
+    let names: Vec<NodeId> = []
+    let is_type = false
+    match tree.node(declaration).data {
+        .Variables { declarators, .. } => for id in tree.list(declarators) {
+            if tree.node(id).data is .Declarator { target, .. } { push_bound_names(tree, target, mut names) }
+        },
+        .FunctionDeclaration { name: .Some(name), .. }
+        | .ClassDeclaration { name: .Some(name), .. }
+        | .FunctionOverload { name: .Some(name), .. }
+        | .Enum { name, .. } => names.push(name),
+        // `A.B.C` declares `A`, and a string declares nothing.
+        .Namespace { name, .. } => push_bound_names(tree, name, mut names),
+        .Interface { name, .. } | .TypeAlias { name, .. } => {
+            names.push(name)
+            is_type = true
+        },
+        _ => (),
+    }
+    (move names, is_type)
+}
+
+// Of a pattern or a name: https://tc39.es/ecma262/#sec-static-semantics-boundnames, in the order of the source.
+priv fn push_bound_names(tree: Tree, pattern: NodeId, mut names: Vec<NodeId>) {
+    let open: Vec<NodeId> = [pattern]
+    loop {
+        let id = open.pop() ?? break
+        match tree.node(id).data {
+            .Binding { .. } => names.push(id),
+            .Typed { target, .. } | .Default { target, .. } | .Rest { target } => open.push(target),
+            .PatternProperty { value, .. } => open.push(value),
+            .QualifiedName { left, .. } => open.push(left),
+            .ArrayPattern { elements: items } | .ObjectPattern { properties: items } => {
+                let list = tree.list(items)
+                for i in 0..list.len() { open.push(list[list.len() - 1 - i]) }
+            },
+            _ => (),
+        }
+    }
+}
+
+// https://tc39.es/ecma262/#sec-parsemodule, step 9: a name that is only imported is exported from the other module. The
+// namespace of a module is a variable of this one. A declared name is never imported too.
+priv fn link_exports(mut record: ModuleRecord, tree: Tree) {
+    let imports: Map<str, u64> = Map.new()
+    for i in 0..record.imports.len() {
+        let entry = record.imports[i]
+        if !(entry.name is .Namespace) {
+            imports.insert(std.text.from_utf8_lossy(tree.text(entry.local) ?? b""), i)
+        }
+    }
+    for i in 0..record.exports.len() {
+        let .Local { name: .Some(local) } = record.exports[i].from else { continue }
+        if !(tree.node(record.exports[i].statement).data is .ExportNames { .. }) { continue }
+        let found = imports.get_cloned(std.text.from_utf8_lossy(tree.text(local) ?? b"")) ?? continue
+        let entry = record.imports[found]
+        record.exports[i].from = .Module { specifier: entry.specifier, name: entry.name }
+        record.exports[i].is_type = record.exports[i].is_type || entry.is_type
+    }
+}

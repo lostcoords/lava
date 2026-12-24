@@ -1,0 +1,127 @@
+namespace lava
+
+priv fn comments_of(source: str, goal: Goal) -> str fails { Error } {
+    let bytes = std.bytes.of_str(source)
+    let tree = parse(bytes, Options { goal })?
+    let texts = ["${c.kind.name()} ${source[c.start.to_u64()..c.end.to_u64()]}" for c in tree.comments]
+    std.text.join(texts, ", ")
+}
+
+test "a tree has every comment once and in order" {
+    assert comments_of("#!a\n// b\nc /* d\n */ --> e\nf <!-- g\n--> h\n//# i", .Script)?
+        == "hashbang #!a, line // b, block /* d\n */, html_close --> e, html_open <!-- g, html_close --> h, line //# i"
+    assert comments_of("a = '// b' + `/* c */ $${/* d */ e // f\n} // g` + /[/*]\\/\\// // h", .Module)?
+        == "block /* d */, line // f, line // h"
+    // Where the parser looks ahead.
+    assert comments_of("for (async /* a */ of /* b */ => { }; ;) c", .Script)? == "block /* a */, block /* b */"
+    assert comments_of("import source /* a */ from /* b */ from 'a'", .Module)? == "block /* a */, block /* b */"
+    assert comments_of("[...a /* b */] = c", .Script)? == "block /* b */"
+}
+
+test "a comment belongs to the token before it at the end of a line, else to the next" {
+    let cases: Vec<(str, str)> = [
+        ("a /* b */\n/* c */ d", "1 true, 18 false"),
+        ("a /* b */ + c", "10 false"),
+        ("/* a */ b", "8 false"),
+        // Read twice, as a guess was wrong.
+        ("a = b ? (c /* d */) : e => f", "18 false"),
+    ]
+    for (source, want) in cases {
+        let bytes = std.bytes.of_str(source)
+        let tree = parse(bytes, Options { dialect: .TypeScript })?
+        let got = std.text.join(["${c.attached_to} ${c.is_trailing}" for c in tree.comments], ", ")
+        assert got == want
+    }
+}
+
+test "a tree knows whether a file must be a module" {
+    let right: Vec<str> = [
+        "import a from 'b'", "import 'a'", "import { a } from 'b'", "import defer * as a from 'b'", "export { }",
+        "export default 1", "export * from 'a'", "export let a", "@a export class B { }", "a(import.meta.url)",
+        "() => import.meta", "await a", "{ await a }", "a = [await b]", "for await (a of b) c", "await using a = b",
+        "for (await using a of b) c", "for (await a; ;) b", "class A { [await b]() { } }", "`$${await a}`",
+        "async () => { await b }; await c",
+    ]
+    let other: Vec<str> = [
+        "", "a", "import('a')", "import.source('a')", "import('a').b", "async () => await a", "async () => { await a }",
+        "async function a() { await b; for await (c of d) e; await using f = g }", "a.import",
+        "({ export: 1, await: 2 })", "class A { async b() { await c } }", "'import a'", "// export {}", "using a = b",
+        "a.await",
+    ]
+    let wrong: Vec<str> = []
+    for source in right {
+        if !has_module_syntax(source)? { wrong.push(source.clone()) }
+    }
+    for source in other {
+        if has_module_syntax(source)? { wrong.push(source.clone()) }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+priv fn has_module_syntax(source: str) -> bool fails { Error } {
+    let bytes = std.bytes.of_str(source)
+    parse(bytes, Options { goal: .Module })?.has_module_syntax
+}
+
+test "only the goal of a module sets that a file has module syntax" {
+    let meta = std.bytes.of_str("import.meta.a")
+    assert !parse(meta, Options { goal: .Expression })?.has_module_syntax
+    let wait = std.bytes.of_str("await a")
+    assert !parse(wait, Options { goal: .Expression, place: EvalPlace { has_await: true } })?.has_module_syntax
+}
+
+priv fn tree_lines(source: str, pad: u32) -> str fails { Error } {
+    let tree = parse(std.bytes.of_str(source), Options { dialect: .TypeScript })?
+    let lines: str = ""
+    for i in 0..tree.nodes().len() - 1 {
+        let node = tree.nodes()[i]
+        let children: Vec<NodeId> = []
+        tree.children_into(node_id(i), mut children)
+        lines.push("${node.start - pad} ${node.end - pad} ${children.len()}\n")
+    }
+    lines
+}
+
+// A short source is read without blocks.
+test "members are the same at each place of a block" {
+    let long = "w".repeat(70)
+    let sources: Vec<str> = [
+        "a.b.c!.d(e.f<g>(1).h)!.i", "this.a.b!, c.d!", "a.bé.c", "a.\\u0062.c", "a.b\\u0063.d", "a.b\n.c /**/ .d.if",
+        "a.$long.b", "a.b?.c.d![e.f].g", "a. b .c", "a.b`c`.d!.e", "a.b = c.d++",
+    ]
+    for source in sources {
+        let expected = tree_lines(source, 0)?
+        for pad in 0u32..70 {
+            let padded = "${" ".repeat(pad.to_u64())}$source${" ".repeat(300)}"
+            assert tree_lines(padded, pad)? == expected
+        }
+    }
+}
+
+test "a list keeps its items at each length" {
+    let tree = tree_with_capacity([], 0, 0)
+    for len in 0..12 {
+        let items = [node_id(len * 100 + i) for i in 0..len]
+        let before = push_run(mut tree, items)
+        let _ = push_run(mut tree, [node_id(7)])
+        assert tree.list(before) == items
+    }
+}
+
+// The names of the nodes, children before their parent.
+priv fn shape_of(source: str, options: Options = Options {}) -> str fails { Error } {
+    let tree = parse(std.bytes.of_str(source), options)?
+    std.text.join([node.data.name() for node in tree.nodes()], " ")
+}
+
+test "a tree has the nodes of its source" {
+    assert shape_of("a(`b`, 1)")? == "reference template_element template number call expression_statement program"
+    assert shape_of("let { a = b } = c")?
+        == "name binding reference default pattern_property object_pattern reference declarator variables program"
+    assert shape_of("(a) => b?.c")?
+        == "binding signature reference name member chain arrow expression_statement program"
+    let element = "jsx_name jsx_name jsx_string jsx_attribute jsx_opening reference jsx_expression jsx_name jsx_element"
+    assert shape_of("<a b='c'>{d}</a>", Options { has_jsx: true })? == "$element expression_statement program"
+    assert shape_of("let a: B<C> = d as E", Options { dialect: .TypeScript })?
+        == "binding type_name type_name type_reference typed reference type_name as declarator variables program"
+}

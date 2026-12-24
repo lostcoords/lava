@@ -1,0 +1,53 @@
+namespace lava
+
+// The answers are those of oxc 0.162.0, but for `Pure` and `NoSideEffects`, where it also says whether they apply.
+test "a comment has the content that its words announce" {
+    let cases: Vec<(str, str)> = [
+        ("#! @license", "prose"),
+        ("<!-- @license", "prose"),
+        ("//", "prose"),
+        ("/**/", "prose"),
+        ("/***/", "prose"),
+        ("/*****/", "prose"),
+        ("// a @b", "prose"),
+        ("//  ", "prose"),
+        ("//! a", "license"),
+        ("/*! a */", "license"),
+        ("// @a @license", "license"),
+        ("/* @a @preserve */", "license"),
+        ("/** a */", "jsdoc"),
+        ("//* a", "prose"),
+        ("/*** a */", "jsdoc"),
+        ("/** a\n * @license */", "jsdoc_license"),
+        ("/* #__PURE__ */", "pure"),
+        ("//@__PURE__", "pure"),
+        ("/* a #__PURE__ */", "prose"),
+        ("/*@__NO_SIDE_EFFECTS__*/", "no_side_effects"),
+        ("/* @__KEY__ */", "property_key"),
+        ("/* @__KEY__ a */", "prose"),
+        ("/* webpackChunkName: 'a' */", "webpack"),
+        ("/* webpack */", "prose"),
+        ("/* turbopackIgnore: true */", "turbopack"),
+        ("/* @vite-ignore */", "vite"),
+        ("/* #vite-ignore */", "prose"),
+        ("/* v8 ignore next */", "coverage"),
+        ("// c8 ignore start", "coverage"),
+        ("// node:coverage disable", "coverage"),
+        ("/* istanbul ignore file */", "coverage_file"),
+        ("// v8 ignore file", "coverage_file"),
+        ("/* v8 ignore files */", "coverage"),
+        ("/* @license ${std.text.repeat("a", 200)} */", "license"),
+        ("/** ${std.text.repeat("a", 200)} */ '@license'", "jsdoc"),
+        ("/** ${std.text.repeat("a", 200)} @license */", "jsdoc_license"),
+    ]
+    let wrong: Vec<str> = []
+    for (source, want) in cases {
+        // Some blocks are read 64 bytes at a time, and those near the end one by one.
+        for rest in ["", "\n${std.text.repeat(" ", 300)}"] {
+            let bytes = std.bytes.of_str("$source$rest")
+            let got = parse(bytes, Options {})?.comments[0].content.name()
+            if got != want { wrong.push("$source: got $got, want $want") }
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}

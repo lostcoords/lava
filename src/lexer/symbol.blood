@@ -1,0 +1,78 @@
+namespace lava
+
+// https://tc39.es/ecma262/#sec-punctuators
+@inline(always)
+priv fn scan_symbol(source: [u8], at: u64) -> Scanned fails { Error } {
+    let b = byte_at(source, at + 1)
+    let c = byte_at(source, at + 2)
+    let (kind, len): (Token.Kind, u64) = match source[at] {
+        '.' => if b == '.' && c == '.' { (.Ellipsis, 3) } else { (.Dot, 1) },
+        '=' => if b == '=' {
+            if c == '=' { (.StrictEqual, 3) } else { (.Equal, 2) }
+        } else if b == '>' {
+            (.Arrow, 2)
+        } else {
+            (.Assign, 1)
+        },
+        '!' => if b == '=' {
+            if c == '=' { (.StrictNotEqual, 3) } else { (.NotEqual, 2) }
+        } else {
+            (.Bang, 1)
+        },
+        '+' => if b == '+' { (.PlusPlus, 2) } else if b == '=' { (.PlusAssign, 2) } else { (.Plus, 1) },
+        '-' => if b == '-' { (.MinusMinus, 2) } else if b == '=' { (.MinusAssign, 2) } else { (.Minus, 1) },
+        '*' => if b == '*' {
+            if c == '=' { (.StarStarAssign, 3) } else { (.StarStar, 2) }
+        } else if b == '=' {
+            (.StarAssign, 2)
+        } else {
+            (.Star, 1)
+        },
+        '/' => if b == '=' { (.SlashAssign, 2) } else { (.Slash, 1) },
+        '%' => if b == '=' { (.PercentAssign, 2) } else { (.Percent, 1) },
+        '<' => if b == '<' {
+            if c == '=' { (.ShiftLeftAssign, 3) } else { (.ShiftLeft, 2) }
+        } else if b == '=' {
+            (.LessEqual, 2)
+        } else {
+            (.Less, 1)
+        },
+        '&' => if b == '&' {
+            if c == '=' { (.AndAndAssign, 3) } else { (.AndAnd, 2) }
+        } else if b == '=' {
+            (.AmpersandAssign, 2)
+        } else {
+            (.Ampersand, 1)
+        },
+        '|' => if b == '|' {
+            if c == '=' { (.OrOrAssign, 3) } else { (.OrOr, 2) }
+        } else if b == '=' {
+            (.BarAssign, 2)
+        } else {
+            (.Bar, 1)
+        },
+        '^' => if b == '=' { (.CaretAssign, 2) } else { (.Caret, 1) },
+        '?' => if b == '?' {
+            if c == '=' { (.CoalesceAssign, 3) } else { (.Coalesce, 2) }
+        } else if b == '.' && !std.text.is_ascii_digit(c) {
+            (.QuestionDot, 2)
+        } else {
+            (.Question, 1)
+        },
+        _ => fail error_at(.InvalidCharacter, at),
+    }
+    Scanned { end: (at + len).to_u32(), kind }
+}
+
+// `next` gives one `>` at a time, so the end of `A<B<C>>` needs no split.
+priv fn scan_greater(source: [u8], at: u64) -> Scanned {
+    let run: u64 = 1
+    while run < 3 && byte_at(source, at + run) == '>' { run += 1 }
+    let is_assign = byte_at(source, at + run) == '='
+    let kind: Token.Kind = match run {
+        1 => if is_assign { .GreaterEqual } else { .Greater },
+        2 => if is_assign { .ShiftRightAssign } else { .ShiftRight },
+        _ => if is_assign { .ShiftRightUnsignedAssign } else { .ShiftRightUnsigned },
+    }
+    Scanned { end: (at + run).to_u32() + if is_assign { 1 } else { 0 }, kind }
+}

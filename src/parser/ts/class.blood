@@ -1,0 +1,138 @@
+namespace lava
+
+// What follows the name of a class: type parameters, `extends` and `implements`.
+priv fn parse_class_head(mut parser: Parser) -> (Option<NodeId>, bool) fails { Error } {
+    let start = parser.token.start
+    let parameters = parse_type_parameters(mut parser)?
+    let parent: Option<NodeId> = .None
+    if eat(mut parser, .Extends)? { parent = .Some(parse_typed_parent(mut parser)?) }
+    let implements: Option<NodeId> = .None
+    if parser.token.kind == .Implements {
+        let first = parser.token.start
+        step(mut parser)?
+        let from = parser.pending.len()
+        parse_parent_types(mut parser)?
+        let types = close_list(mut parser.tree, mut parser.pending, from)
+        implements = .Some(finish(mut parser, first, .Implements { types }))
+    }
+    let has_parent = parent is .Some(_)
+    if parameters is .None && implements is .None { return (parent, has_parent) }
+    let head = finish(mut parser, start, .ClassHead { parameters, parent, implements })
+    (.Some(head), has_parent)
+}
+
+// `B<C> {`: before a `{` the types are not those of an expression.
+priv fn parse_typed_parent(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let expression = parse_parent(mut parser)?
+    if !(parser.token.kind is .Less | .ShiftLeft) { return expression }
+    let types_start = parser.token.start
+    let arguments = parse_type_arguments(mut parser)?
+    finish(mut parser, start, .Instantiation { expression, arguments, types_start })
+}
+
+// A member with the words that only TypeScript has. `static` may be among them.
+priv fn parse_typed_member(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let modifiers = TypeModifiers {}
+    let is_static = false
+    loop {
+        let word = parser.token
+        let is_word = is_type_modifier(word.kind) || (word.kind == .Static && !is_static)
+        if !is_word { break }
+        step(mut parser)?
+        if word.kind == .Static && parser.token.kind == .LeftBrace {
+            if modifiers != NO_MODIFIERS { fail unexpected(parser) }
+            return parse_static_block(mut parser, start)?
+        }
+        // `static` may have its member on the next line.
+        let has_member = starts_member_name(parser) && (word.kind == .Static || !parser.token.after_line_break)
+        if !has_member {
+            let member = Member { is_static, modifiers }
+            return end_typed_member(mut parser, start, end_member(mut parser, start, .Some(word), member)?, modifiers)?
+        }
+        if word.kind == .Static {
+            if modifiers.is_readonly || modifiers.is_abstract || modifiers.is_override {
+                fail Error { at: word.start, kind: .ModifierOutOfPlace }
+            }
+            is_static = true
+        } else {
+            let is_late = is_static && word.kind is .Public | .Protected | .Private | .Abstract
+            if is_late { fail Error { at: word.start, kind: .ModifierOutOfPlace } }
+            add_modifier(mut modifiers, word)?
+        }
+    }
+    if parser.token.kind == .LeftBracket && starts_index_signature(mut parser)? {
+        let is_wrong = TypeModifiers { is_readonly: false, ..modifiers } != NO_MODIFIERS
+        if is_wrong { fail Error { at: start, kind: .ModifierOutOfPlace } }
+        return parse_index_signature(mut parser, start, modifiers.is_readonly, is_static)?
+    }
+    let word = parser.token
+    let member = parse_member_head(mut parser, start, word, Member { is_static, modifiers })?
+    end_typed_member(mut parser, start, member, modifiers)?
+}
+
+priv fn end_typed_member(
+    mut parser: Parser,
+    start: u32,
+    item: NodeId,
+    modifiers: TypeModifiers,
+) -> NodeId fails { Error } {
+    if modifiers == NO_MODIFIERS { return item }
+    let is_field = parser.tree.node(item).data is .Field { is_accessor: false, .. }
+    let is_wrong = ((modifiers.is_readonly || modifiers.is_declare) && !is_field)
+        || (modifiers.is_abstract && parser.tree.node(item).data is .Method { .. })
+    if is_wrong { fail Error { at: start, kind: .ModifierOutOfPlace } }
+    finish(mut parser, start, .Modified { item, modifiers })
+}
+
+// `?`, `!` and the type after the name of a member. A name in brackets gets a node that covers them.
+priv fn end_typed_key(mut parser: Parser, start: u32, key: NodeId, is_computed: bool) -> NodeId fails { Error } {
+    let has_mark = parser.token.kind == .Question || (parser.token.kind == .Bang && !parser.token.after_line_break)
+    if !has_mark && parser.token.kind != .Colon { return key }
+    let target = if is_computed { finish(mut parser, start, .ComputedKey { expression: key }) } else { key }
+    let typed = parse_annotation(mut parser, start, target)?
+    // `a: T(b)` is no method, and neither is `a!()`.
+    let is_field = parser.tree.node(typed).data is .Typed { annotation: .Some(_), .. } | .Typed { mark: .Definite, .. }
+    if is_field && parser.token.kind is .LeftParen | .Less { fail unexpected(parser) }
+    typed
+}
+
+// A method without a body. Its `?` stays with the key.
+priv fn end_method_signature(
+    mut parser: Parser,
+    start: u32,
+    key: NodeId,
+    signature: NodeId,
+    kind: MethodKind,
+    is_computed: bool,
+    member: Member,
+) -> NodeId fails { Error } {
+    if member.head.function is .Generator | .AsyncGenerator {
+        fail Error { at: start, kind: .ModifierOutOfPlace }
+    }
+    // Only the one with the body declares a private name.
+    if parser.tree.node(key).data is .PrivateName { .. } {
+        parser.privates.declared.truncate(parser.privates.declared.len() - 1)
+    }
+    let is_static = member.is_static
+    let data: Node.Data = .MethodSignature { key, signature, kind, is_computed, is_optional: false, is_static }
+    finish(mut parser, start, data)
+}
+
+// https://github.com/microsoft/TypeScript/blob/v6.0.3/src/compiler/checker.ts, checkGrammarProperty
+priv fn check_typed_field(parser: Parser, key: NodeId, has_value: bool, member: Member) fails { Error } {
+    let node = parser.tree.node(key)
+    let .Typed { mark, annotation, .. } = node.data else { return }
+    let is_wrong = match mark {
+        .None => false,
+        .Optional => member.is_accessor,
+        .Definite => has_value
+            || annotation is .None
+            || member.is_static
+            || member.modifiers.is_abstract
+            || member.modifiers.is_declare
+            || parser.is_ambient,
+    }
+    if is_wrong { fail Error { at: node.start, kind: .MarkOutOfPlace } }
+}

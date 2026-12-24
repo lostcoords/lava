@@ -1,0 +1,40 @@
+namespace lava
+
+test "a string has the value that its escapes spell" {
+    let cases: Vec<(str, [u8])> = [
+        (r"'abc'", b"abc"),
+        (r"''", b""),
+        (r"'\u0061\x62\u{63}'", b"abc"),
+        (r"'\a\'\\'", b"a'\\"),
+        (r"'\b\t\n\v\f\r'", [8, 9, 10, 11, 12, 13]),
+        (r"'\0\60\101\1011\400\8\9'", b"\x000AA1 089"),
+        ("'a\\\nb\\\r\nc\\\u{2028}d'", b"abcd"),
+        (r"'\é'", [0xC3, 0xA9]),
+        ("'é'", [0xC3, 0xA9]),
+        (r"'\u00e9'", [0xC3, 0xA9]),
+        (r"'\X62'", b"X62"),
+        (r"'\ud83d\ude00'", [0xF0, 0x9F, 0x98, 0x80]),
+        (r"'\u{d83d}\ude00'", [0xF0, 0x9F, 0x98, 0x80]),
+        (r"'\ud83d'", [0xED, 0xA0, 0xBD]),
+        (r"'\ud83da\ude00'", [0xED, 0xA0, 0xBD, 'a', 0xED, 0xB8, 0x80]),
+        (r"'\ude00\ud83d'", [0xED, 0xB8, 0x80, 0xED, 0xA0, 0xBD]),
+        (r"'\ud83d\ud83d\ude00'", [0xED, 0xA0, 0xBD, 0xF0, 0x9F, 0x98, 0x80]),
+        (r"'\7\377'", [7, 0xC3, 0xBF]),
+        (r"'\ud800\udc00'", [0xF0, 0x90, 0x80, 0x80]),
+        (r"'\udbff\udfff'", [0xF4, 0x8F, 0xBF, 0xBF]),
+        (r"'\udbff\udc00'", [0xF4, 0x8F, 0xB0, 0x80]),
+        (r"'\ud800'", [0xED, 0xA0, 0x80]),
+        (r"'\udfff'", [0xED, 0xBF, 0xBF]),
+        ("'\\ud83d\\\n\\ude00'", [0xF0, 0x9F, 0x98, 0x80]),
+        (r"'\ud83d\ude00\ude00'", [0xF0, 0x9F, 0x98, 0x80, 0xED, 0xB8, 0x80]),
+    ]
+    let wrong: Vec<str> = []
+    for (text, value) in cases {
+        let source = std.bytes.of_str(text)
+        let lexer = Lexer.new(source, .Script)
+        let token = lexer.next()?
+        let plain = plain_string(source, token)
+        if plain.view_of() != value { wrong.push("$text: ${plain.view_of().to_vec()}") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}

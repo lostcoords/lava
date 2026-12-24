@@ -1,0 +1,64 @@
+namespace lava
+
+// https://github.com/tc39/proposal-decorators#detailed-design
+priv fn parse_decorators(mut parser: Parser) -> ListId fails { Error } {
+    let from = parser.pending.len()
+    while parser.token.kind == .At {
+        let decorator = parse_decorator(mut parser)?
+        parser.pending.push(decorator)
+    }
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+// Parentheses, or names with dots between them and at most one call at the end.
+priv fn parse_decorator(mut parser: Parser) -> NodeId fails { Error } {
+    let at = parser.token.start
+    step(mut parser)?
+    let start = parser.token.start
+    if parser.token.kind == .LeftParen {
+        let expression = parse_parenthesized(mut parser)?
+        return finish(mut parser, at, .Decorator { expression })
+    }
+    let expression = parse_name(mut parser, .Reference)?
+    while parser.token.kind == .Dot { expression = parse_dot(mut parser, start, expression)? }
+    if parser.is_typescript { expression = parse_typed_postfix(mut parser, .Left, start, expression)? }
+    if parser.token.kind == .LeftParen { expression = parse_call(mut parser, start, expression, false)? }
+    finish(mut parser, at, .Decorator { expression })
+}
+
+priv fn parse_decorated_class(mut parser: Parser, form: FunctionForm) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let decorators = parse_decorators(mut parser)?
+    end_decorated_class(mut parser, start, decorators, form)?
+}
+
+priv fn end_decorated_class(
+    mut parser: Parser,
+    start: u32,
+    decorators: ListId,
+    form: FunctionForm,
+) -> NodeId fails { Error } {
+    if parser.is_typescript && parser.token.kind is .Abstract | .Declare {
+        let item = parse_declaration_or_name(mut parser)?
+        let is_class = match parser.tree.node(item).data {
+            .Modified { item: inner, .. } => parser.tree.node(inner).data is .ClassDeclaration { .. },
+            _ => false,
+        }
+        if !is_class { fail Error { at: start, kind: .DecoratorOutOfPlace } }
+        return finish(mut parser, start, .Decorated { decorators, item })
+    }
+    if parser.token.kind != .Class { fail expected(parser, .Class) }
+    let item = parse_class(mut parser, form)?
+    finish(mut parser, start, .Decorated { decorators, item })
+}
+
+priv fn parse_decorated_member(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let decorators = parse_decorators(mut parser)?
+    let item = parse_class_member(mut parser)?
+    let node = parser.tree.node(item)
+    let is_wrong = is_constructor(parser.tree, item) || node.data is .StaticBlock { .. } | .MethodSignature { .. }
+        | .IndexSignature { .. }
+    if is_wrong { fail Error { at: node.start, kind: .DecoratorOutOfPlace } }
+    finish(mut parser, start, .Decorated { decorators, item })
+}

@@ -1,0 +1,79 @@
+namespace lava
+
+priv fn message_of(source: str, goal: Goal) -> str {
+    let bytes = std.bytes.of_str(source)
+    if error_of(source, goal) is .Some(error) { error.message(bytes) } else { "no error" }
+}
+
+priv fn wrong_messages(cases: [(str, str)], goal: Goal) -> str {
+    let wrong: Vec<str> = if cases.len() == 0 { ["no cases"] } else { [] }
+    for (source, want) in cases {
+        let got = message_of(source, goal)
+        if got != want { wrong.push("$source: got $got") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "an error says what is wrong" {
+    let cases: Vec<(str, str)> = [
+        ("a b", "Unexpected `b`"),
+        ("a 'b'", "Unexpected string"),
+        ("a 1", "Unexpected number"),
+        ("a 1n", "Unexpected number"),
+        ("a = ", "Unexpected end of the source"),
+        ("é é", "Unexpected `é`"),
+        ("a = )", "Unexpected `)`"),
+        ("a = i\\u0066", "Unexpected `i\\u0066`"),
+        ("a #b", "Unexpected `#b`"),
+        ("[`a` b]", "Expected `,`, found `b`"),
+        ("(a", "Expected `)`, found end of the source"),
+        ("if a", "Expected `(`, found `a`"),
+        ("a ? b", "Expected `:`, found end of the source"),
+        ("do a; until", "Expected `while`, found `until`"),
+        ("`$${a b}`", "Expected `}`, found `b`"),
+        ("f(a `b` 1)", "Expected `,`, found number"),
+        ("[a 'b']", "Expected `,`, found string"),
+        ("a?.b`c`", "Unexpected template"),
+        ("a = /b", "Regular expression without an end"),
+        ("a: a: b", "The label `a` is already in use"),
+        ("a: { break b }", "There is no label `b` here"),
+        ("let [let] = a", "`let` can not be a name in this declaration"),
+        ("break", "`break` is not in a loop or a `switch`"),
+        ("continue", "`continue` is not in a loop"),
+        ("var enum", "`enum` can not be a name here"),
+        ("async (await) => a", "`await` can not be a name here"),
+        ("function* f(a = yield) { }", "`yield` is not allowed in parameters"),
+        ("await a", "`await` needs an async function or the top of a module"),
+        ("await 'x'", "`await` needs an async function or the top of a module"),
+        ("await; a b", "Unexpected `b`"),
+        ("async a b", "Expected `=>`, found `b`"),
+        ("a?.b`c$${d}`", "Unexpected template"),
+        ("class A { #a; b() { #a + c } }", "Expected `in`, found `+`"),
+        ("(await }", "Expected `)`, found `}`"),
+        ("(await", "Expected `)`, found end of the source"),
+        ("a(await\nb)", "`await` needs an async function or the top of a module"),
+        ("await 1", "`await` needs an async function or the top of a module"),
+        ("function f() { b(await a) }", "`await` needs an async function or the top of a module"),
+        ("class A { #a; #a }", "`#a` is already declared"),
+        ("a.#b", "No class around this declares `#b`"),
+        ("'use strict'; with (a) b", "`with` is not allowed like this in strict mode"),
+        ("'use strict'; 010", "A number that starts with `0` is not allowed in strict mode"),
+        ("'use strict'; '\\1'", "An octal escape is not allowed in strict mode"),
+        ("'use strict'; delete a", "`a` is not allowed like this in strict mode"),
+    ]
+    assert wrong_messages(cases, .Script) == ""
+}
+
+test "an error of a module says what is wrong" {
+    let cases: Vec<(str, str)> = [
+        ("@a b", "Expected `class`, found `b`"),
+        ("for await (a in b) c", "Expected `of`, found `in`"),
+        ("import a from b", "Expected string, found `b`"),
+        ("import a from 'b' with { c: 1 }", "Expected string, found number"),
+        ("import a 'b'", "Expected `from`, found string"),
+        ("import.a", "Unexpected `a`"),
+    ]
+    assert wrong_messages(cases, .Module) == ""
+    let cut: Vec<(str, str)> = [("function () { }", "The parameters or the body of this function end too early")]
+    assert wrong_messages(cut, .Function { body_start: 3 }) == ""
+}

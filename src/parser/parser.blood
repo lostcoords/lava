@@ -1,0 +1,278 @@
+/// The parser for JavaScript, TypeScript and JSX. It also reports the early errors that need no scopes. `analyze`
+/// reports the others.
+namespace lava
+
+// What the code around a token allows.
+@derive(Copy)
+priv struct Context {
+    has_await: bool = false,
+    has_yield: bool = false,
+    has_return: bool = false,
+    is_strict: bool = false,
+    can_break: bool = false,
+    can_continue: bool = false,
+    has_new_target: bool = false,
+    has_super_property: bool = false,
+    has_super_call: bool = false,
+    // Of the class whose member is read: only its constructor may call `super`.
+    has_parent_class: bool = false,
+    // https://tc39.es/ecma262/#sec-class-definitions-static-semantics-early-errors: in fields and static blocks.
+    refuses_arguments: bool = false,
+    refuses_await: bool = false,
+    // In the declarators of `let`, `const` and `using`.
+    refuses_let: bool = false,
+}
+
+priv struct Parser {
+    source: [u8],
+    goal: Goal,
+    lexer: Lexer,
+    token: Token,
+    last_end: u32 = 0,
+    tree: Tree,
+    context: Context = Context {},
+    // `{ a = 1 }` is only right as a pattern. How many are not in one yet.
+    open_defaults: u32 = 0,
+    protos: Protos = Protos {},
+    patterns: PatternParser,
+    // Where the last `yield` or `await` started: the parameters of an arrow may not have one.
+    last_suspension: Option<u32> = .None,
+    // Where `await` was last a name: the parameters of an async arrow may not have one.
+    last_await_name: Option<u32> = .None,
+    // The last place that is only right in sloppy code: `"use strict"` may come after it.
+    last_sloppy: Option<u32> = .None,
+    labels: Labels = Labels {},
+    privates: Privates = Privates {},
+    // Whether the block or `switch` that is read has a declaration other than `var`.
+    declares: bool = false,
+    is_typescript: bool = false,
+    has_jsx: bool = false,
+    // Inside a `declare` or a declaration file, where nothing runs.
+    is_ambient: bool = false,
+    // After the `extends` of a conditional type: the next `extends` is not its own.
+    refuses_conditional: bool = false,
+    guesses: Guesses = Guesses {},
+    // The items of the lists that are still open.
+    pending: Vec<NodeId> = [],
+    // How many calls of `descend` are open.
+    depth: u32 = 0,
+    // Whether to go on after an error: only once a source is known to have one.
+    recovers: bool = false,
+    errors: Vec<Error> = [],
+    // For `parse_expression<Resumed>`.
+    operand: Operand = Operand { start: 0, node: node_id(0) },
+}
+
+// Every cycle of calls in the parser passes one of these, so the source can not overflow the stack.
+// In a release build all levels fit in 1.8 MB, and a small thread has 2 MB: `tests/stack.sh`.
+priv const MAX_DEPTH: u32 = 2000
+
+@inline(always)
+priv fn descend(mut parser: Parser) fails { Error } {
+    if parser.depth == MAX_DEPTH { fail Error { at: parser.token.start, kind: .TooDeep } }
+    parser.depth += 1
+}
+
+// A failure ends the parse, so only a success comes back up.
+@inline(always)
+priv fn ascend(mut parser: Parser) { parser.depth -= 1 }
+
+/// Parses `source`, and fails with the first syntax error found. Errors that need scopes, such as `let a; let a`, are
+/// reported by `analyze`. The tree borrows `source`, and has at most `(3 * n + 3) / 2` nodes for `n` bytes.
+///
+/// `private_names` is for the code of a direct `eval` inside a class: the private names in scope, without the `#`.
+pub fn parse(
+    source: [u8],
+    options: Options = Options {},
+    private_names: Option<[str]> = .None,
+) -> Tree fails { Error } requires source.len() <= std.u32.MAX.to_u64() {
+    let parser = open_parser(source, options)
+    if parser.goal is .Expression || private_names is .Some(_) { parser.privates.depth = 1 }
+    read_first(mut parser)?
+    parse_goal(mut parser)?
+    check_whole(parser, private_names)?
+    close_program(mut parser)
+    let Parser { tree, lexer, .. } = move parser
+    end_tree(mut tree, move lexer, options.dialect)
+    tree
+}
+
+// What is only known at the end of the source.
+priv fn check_whole(parser: Parser, private_names: Option<[str]>) fails { Error } {
+    if parser.open_defaults > 0 { fail open_default(parser.tree) }
+    if parser.guesses.open_marks > 0 { fail open_mark(parser.tree) }
+    check_protos(parser)?
+    // An expression comes from code where they were checked.
+    if !(parser.goal is .Expression) { check_privates(parser.privates, parser.source, private_names)? }
+}
+
+priv fn read_first(mut parser: Parser) fails { Error } {
+    parser.token = parser.lexer.next()?
+    let is_hashbang = parser.lexer.comments.len() > 0 && parser.lexer.comments[0].kind == .Hashbang
+    if is_hashbang { parser.lexer.comments[0].attached_to = parser.token.start }
+}
+
+// Before the first token.
+priv fn open_parser(source: [u8], options: Options) -> Parser requires source.len() <= std.u32.MAX.to_u64() {
+    let goal = options.goal
+    let lexer = Lexer.new(source, if goal is .Module { .Module } else { .Script })
+    let tree = tree_with_capacity(source, source.len() / 4, source.len() / 8)
+    let context = context_of_goal(options)
+    Parser {
+        source,
+        goal,
+        lexer,
+        token: Token { start: 0, end: 0, kind: .End },
+        tree,
+        context,
+        patterns: PatternParser { source },
+        is_typescript: options.dialect != .JavaScript,
+        has_jsx: options.has_jsx,
+        is_ambient: options.dialect == .Declarations,
+    }
+}
+
+priv fn close_program(mut parser: Parser) {
+    let body = close_list(mut parser.tree, mut parser.pending, 0)
+    parser.tree.is_strict = parser.context.is_strict
+    let _ = push_node(mut parser.tree, 0, parser.source.len().to_u32(), .Program { body, goal: parser.goal })
+}
+
+// Gives the tree what the lexer has kept.
+priv fn end_tree(mut tree: Tree, move lexer: Lexer, dialect: Dialect) {
+    let Lexer { comments, texts, .. } = move lexer
+    tree.comments = move comments
+    tree.texts = move texts
+    tree.dialect = dialect
+}
+
+@inline(always)
+priv fn advance(mut parser: Parser) fails { Error } {
+    parser.last_end = parser.token.end
+    next_into(mut parser.lexer, mut parser.token)?
+}
+
+// `advance` for code that seldom runs.
+@inline(never)
+priv fn step(mut parser: Parser) fails { Error } { advance(mut parser)? }
+
+// Here and in `expect` the test is in place, and the reading is shared.
+@inline(always)
+priv fn eat(mut parser: Parser, kind: Token.Kind) -> bool fails { Error } {
+    if parser.token.kind != kind { return false }
+    step(mut parser)?
+    true
+}
+
+@inline(always)
+priv fn expect(mut parser: Parser, kind: Token.Kind) fails { Error } {
+    if parser.token.kind != kind { fail expected(parser, kind) }
+    step(mut parser)?
+}
+
+@cold
+priv fn unexpected(parser: Parser) -> Error {
+    error_here(parser, .UnexpectedToken)
+}
+
+@cold
+priv fn expected(parser: Parser, token: Token.Kind) -> Error {
+    error_here(parser, .Expected { token })
+}
+
+// A token in the wrong place, unless the words around it tell more.
+@cold
+priv fn error_here(parser: Parser, otherwise: Error.Kind) -> Error {
+    let is_after_await = parser.last_await_name is .Some(start) && start + 5 == parser.last_end
+    let is_operand = is_name(parser.token.kind) || parser.token.kind is .StringLiteral | .NumberLiteral
+    let kind: Error.Kind = if parser.token.kind == .Export {
+        .ModuleOnly
+    } else if is_after_await && is_operand {
+        .AwaitOutsideAsync
+    } else {
+        otherwise
+    }
+    Error { at: parser.token.start, kind }
+}
+
+// A word that can not be a name, or no word at all.
+@cold
+priv fn not_a_name(at: u32, kind: Token.Kind) -> Error {
+    Error { at, kind: if is_name(kind) { .ReservedName } else { .UnexpectedToken } }
+}
+
+// Whether a word can name a variable: `await` and `yield` can not where they are operators.
+@inline
+priv fn can_name(parser: Parser, kind: Token.Kind) -> bool {
+    if kind == .Await {
+        let is_free = parser.lexer.mode == .Script || parser.is_ambient
+        return !parser.context.has_await && !parser.context.refuses_await && is_free
+    }
+    if kind == .Yield { return !parser.context.has_yield }
+    is_identifier(kind)
+}
+
+@inline
+priv fn finish(mut parser: Parser, start: u32, data: Node.Data) -> NodeId {
+    push_node(mut parser.tree, start, parser.last_end, data)
+}
+
+@inline(always)
+priv fn close_list(mut tree: Tree, mut pending: Vec<NodeId>, from: u64) -> ListId {
+    let id = push_run(mut tree, pending[from..])
+    pending.truncate(from)
+    id
+}
+
+@inline(always)
+priv fn leaf(mut parser: Parser, data: Node.Data) -> NodeId fails { Error } {
+    let token = parser.token
+    advance(mut parser)?
+    push_node(mut parser.tree, token.start, token.end, data)
+}
+
+// `advance`, with all `.a` that directly follow the token.
+@inline(always)
+priv fn advance_members(mut parser: Parser, start: u32, object: NodeId) -> NodeId fails { Error } {
+    parser.last_end = parser.token.end
+    let left = object
+    loop {
+        let end = read_member(parser.source, mut parser.lexer.at, mut parser.lexer.blocks).to_u32()
+        if end == 0 { break }
+        let property = push_node(mut parser.tree, parser.last_end + 1, end, .Name { has_escape: false })
+        left = push_node(mut parser.tree, start, end, .Member { object: left, property, is_optional: false })
+        parser.last_end = end
+    }
+    next_into(mut parser.lexer, mut parser.token)?
+    left
+}
+
+// `advance` over a word and the `:` that directly follows it, if one does. A word or a type must come next.
+@inline(always)
+priv fn advance_colon(mut parser: Parser) -> bool fails { Error } {
+    if byte_at(parser.source, parser.token.end.to_u64()) != ':' { return false }
+    skip_byte(mut parser.lexer)
+    next_into(mut parser.lexer, mut parser.token)?
+    true
+}
+
+// The same with a `?` before the `:`.
+@inline(always)
+priv fn advance_optional_colon(mut parser: Parser) -> bool fails { Error } {
+    let end = parser.token.end.to_u64()
+    if byte_at(parser.source, end) != '?' || byte_at(parser.source, end + 1) != ':' { return false }
+    skip_byte(mut parser.lexer)
+    skip_byte(mut parser.lexer)
+    next_into(mut parser.lexer, mut parser.token)?
+    true
+}
+
+// The first byte after the trivia at `at`, for the few places that must look ahead.
+priv fn byte_after(parser: Parser, at: u32) -> u8 fails { Error } {
+    byte_at(parser.source, trivia_end(parser, at.to_u64())?)
+}
+
+priv fn trivia_end(parser: Parser, at: u64) -> u64 fails { Error } {
+    let comments: Vec<Comment> = []
+    skip_trivia(parser.source, parser.lexer.mode, at, mut comments)?.end
+}

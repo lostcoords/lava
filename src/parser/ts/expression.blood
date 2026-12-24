@@ -1,0 +1,176 @@
+namespace lava
+
+// Whether `(` belongs to the expression. After `new` and `@` it does not.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum Calls { Taken, Left }
+
+// `a!`, `a<T>` and what may follow them as after any other expression.
+@inline(never)
+priv fn parse_typed_postfix(mut parser: Parser, calls: Calls, start: u32, first: NodeId) -> NodeId fails { Error } {
+    let left = first
+    loop {
+        match parser.token.kind {
+            .Bang if !parser.token.after_line_break => {
+                step(mut parser)?
+                left = finish(mut parser, start, .NonNull { expression: left })
+            },
+            .Less | .ShiftLeft => {
+                let .Some(typed) = guess_type_arguments(mut parser, start, left) else { return left }
+                left = typed
+                if parser.token.kind == .Dot || (parser.token.kind == .QuestionDot && names_member(parser)?) {
+                    fail unexpected(parser)
+                }
+            },
+            .Dot => left = parse_dot(mut parser, start, left)?,
+            .LeftParen if calls == .Taken => left = parse_call(mut parser, start, left, false)?,
+            .LeftBracket => left = parse_index(mut parser, start, left, false)?,
+            _ => return left,
+        }
+    }
+}
+
+// `?.b` and not `?.(b)` or `?.[b]`.
+priv fn names_member(parser: Parser) -> bool fails { Error } {
+    let next = byte_after(parser, parser.token.end)?
+    starts_word(next) || next == '#'
+}
+
+// `a<T>`, unless the `<` turns out to be an operator.
+priv fn guess_type_arguments(mut parser: Parser, start: u32, expression: NodeId) -> Option<NodeId> {
+    let at = parser.token.start
+    if was_wrong(parser, at) { return .None }
+    let before = checkpoint(parser)
+    let recovers = stop_recovery(mut parser)
+    let found = try { parse_expression_types(mut parser)? } catch { Error { .. } => .None }
+    parser.recovers = recovers
+    if found is .Some(arguments) {
+        return .Some(finish(mut parser, start, .Instantiation { expression, arguments, types_start: at }))
+    }
+    // The types inside that got no `>` will not get one as expressions either.
+    for i in before.open_angles..parser.guesses.open_angles.len() {
+        let inner = parser.guesses.open_angles[i]
+        note_wrong(mut parser, inner)
+    }
+    note_wrong(mut parser, at)
+    rewind(mut parser, before)
+    .None
+}
+
+// Each `!` in a chain. In `a?.b!.c` they are a part of it, else the chain ends before them and this is the whole.
+priv fn parse_chain_marks(mut parser: Parser, start: u32, expression: NodeId) -> Option<NodeId> fails { Error } {
+    let end = parser.last_end
+    let marks: Vec<u32> = []
+    while parser.token.kind == .Bang && !parser.token.after_line_break {
+        marks.push(parser.token.end)
+        step(mut parser)?
+    }
+    let goes_on = match parser.token.kind {
+        .Dot | .LeftBracket | .LeftParen => true,
+        .Less | .ShiftLeft => {
+            let before = checkpoint(parser)
+            let has_call = guess_call_types(mut parser, start, expression) is .Some(_)
+            if has_call { rewind(mut parser, before) }
+            has_call
+        },
+        _ => false,
+    }
+    let left = if goes_on { expression } else { push_node(mut parser.tree, start, end, .Chain { expression }) }
+    for mark in marks { left = push_node(mut parser.tree, start, mark, .NonNull { expression: left }) }
+    if goes_on { .None } else { .Some(left) }
+}
+
+// In `a?.b<T>(c)` a call must follow. Without one the chain ends before the types.
+priv fn guess_call_types(mut parser: Parser, start: u32, expression: NodeId) -> Option<NodeId> {
+    let before = checkpoint(parser)
+    let typed = guess_type_arguments(mut parser, start, expression)
+    if typed is .Some(_) && parser.token.kind != .LeftParen {
+        rewind(mut parser, before)
+        return .None
+    }
+    typed
+}
+
+priv fn parse_expression_types(mut parser: Parser) -> Option<ListId> fails { Error } {
+    let from = parser.pending.len()
+    open_angle(mut parser)?
+    loop {
+        let type = parse_item_type(mut parser)?
+        parser.pending.push(type)
+        if parser.token.kind != .Comma { break }
+        step(mut parser)?
+    }
+    // `>>` and `>=` are operators here.
+    let next = byte_at(parser.source, parser.token.end.to_u64())
+    if parser.token.kind != .Greater || next == '>' || next == '=' { return .None }
+    step(mut parser)?
+    if !follows_type_arguments(parser) { return .None }
+    .Some(close_list(mut parser.tree, mut parser.pending, from))
+}
+
+// `canFollowTypeArgumentsInExpression`: what follows must not start an operand of `>`.
+priv fn follows_type_arguments(parser: Parser) -> bool {
+    match parser.token.kind {
+        .Less | .Greater | .Plus | .Minus => false,
+        k => parser.token.after_line_break || !starts_operand(k),
+    }
+}
+
+priv fn starts_operand(kind: Token.Kind) -> bool {
+    match kind {
+        .This | .Super | .Null | .True | .False | .NumberLiteral | .BigIntLiteral | .StringLiteral | .LeftBracket
+        | .LeftBrace | .Function | .Class | .New | .Slash | .SlashAssign | .Import | .Tilde | .Bang | .Delete
+        | .Typeof | .Void | .PlusPlus | .MinusMinus | .Await | .Yield | .PrivateName | .At => true,
+        // `a<b> as c`: an operator too.
+        .As | .Satisfies => false,
+        _ => is_identifier(kind),
+    }
+}
+
+// At `as` or `satisfies`.
+priv fn parse_cast(mut parser: Parser, start: u32, expression: NodeId) -> NodeId fails { Error } {
+    let is_as = parser.token.kind == .As
+    step(mut parser)?
+    let type = parse_inner_type(mut parser)?
+    finish(mut parser, start, if is_as { .As { expression, type } } else { .Satisfies { expression, type } })
+}
+
+// An expression that starts with `<`: `<T>(a) => b`, an element, or `<T>a`.
+priv fn parse_angle_expression(mut parser: Parser, least: Power, stop: Stop) -> NodeId fails { Error } {
+    let start = parser.token.start
+    if !parser.is_typescript && !parser.has_jsx { fail unexpected(parser) }
+    if least <= .Assignment && parser.is_typescript {
+        let arrow = guess_generic_arrow(mut parser, start, .Normal, stop)?
+        if arrow is .Some(found) { return end_low_expression(mut parser, least, stop, start, found)? }
+    }
+    if least > .Unary { fail unexpected(parser) }
+    if parser.has_jsx {
+        let element = parse_jsx_element(mut parser, .Expression)?
+        // As in TypeScript nothing may follow that binds as tight as `.`: `<a/>.b` needs parentheses.
+        parser.operand = Operand { start, node: element, limit: .Exponent }
+        return parse_expression<Resumed>(mut parser, least, stop)?
+    }
+    step(mut parser)?
+    let type = parse_inner_type(mut parser)?
+    expect(mut parser, .Greater)?
+    let expression = parse_expression<Fresh>(mut parser, .Unary)?
+    check_power(parser, start)?
+    let assertion = finish(mut parser, start, .TypeAssertion { type, expression })
+    parser.operand = Operand { start, node: assertion, limit: .Exponent }
+    parse_expression<Resumed>(mut parser, least, stop)?
+}
+
+// After `a?`: the end of a parameter, and not the middle of `a ? b : c`.
+@inline
+priv fn ends_mark(kind: Token.Kind) -> bool {
+    kind is .Colon | .Comma | .RightParen | .Assign
+}
+
+priv fn parse_marked(mut parser: Parser, start: u32, target: NodeId) -> NodeId fails { Error } {
+    // JavaScript comes here too, for the wrong `a ? : b`.
+    let can_be = parser.is_typescript
+        && parser.tree.node(target).data is .Reference { .. } | .Object { .. } | .Array { .. }
+    if !can_be { fail unexpected(parser) }
+    parser.guesses.open_marks += 1
+    end_annotation(mut parser, start, target, .Optional)?
+}

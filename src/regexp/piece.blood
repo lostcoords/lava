@@ -1,0 +1,99 @@
+namespace lava
+
+/// A node of a pattern. Its source range goes from byte `start` up to, but not including, byte `end`.
+@repr(C)
+@derive(Copy)
+pub struct Piece {
+    pub start: u32,
+    pub end: u32,
+    pub data: Piece.Data,
+}
+
+/// The index of a piece in `Pattern.pieces`. It is only valid for the pattern that it came from.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct PieceId { priv raw: u32 }
+
+/// A lookaround assertion: `(?=a)`, `(?!a)`, `(?<=a)` or `(?<!a)`.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum LookKind { Ahead, NotAhead, Behind, NotBehind }
+
+/// A character class escape: `\d`, `\D`, `\s`, `\S`, `\w` or `\W`.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum ClassKind { Digit, NotDigit, Space, NotSpace, Word, NotWord }
+
+/// The set operation between the items of a class: `[ab]`, `[a&&b]` or `[a--b]`. The last two need the `v` flag.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum SetOperation { Union, Intersection, Subtraction }
+
+/// The flags `i`, `m` and `s` that a group turns on or off, as in `(?i-m:a)`.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Modifiers {
+    pub ignore_case: bool = false,
+    pub multiline: bool = false,
+    pub dot_all: bool = false,
+}
+
+/// The syntax that a piece stands for, with its fields. Names are byte offsets: a group name or property name starts at
+/// that byte of the pattern. `Pattern.group_name` reads a group name.
+@repr(C, u8)
+@derive(Copy)
+pub enum Piece.Data {
+    Disjunction { alternatives: ListId },
+    Alternative { terms: ListId },
+    /// `max` is `.None` if there is no upper limit. Counts above 2 ** 32 - 2 are stored as 2 ** 32 - 2.
+    Quantifier { atom: PieceId, min: u32, max: Option<std.NonMaxU32>, is_lazy: bool },
+
+    Start,
+    End,
+    WordBoundary,
+    NotWordBoundary,
+    Look { body: PieceId, kind: LookKind },
+
+    /// A code point with the `u` or `v` flag, else a UTF-16 code unit.
+    Character { value: u32 },
+    Dot,
+    ClassEscape { kind: ClassKind },
+    /// `\p{name=value}` or `\P{name=value}`. `value` is the byte offset after the `=`, or `.None` without one.
+    Property { name: u32, value: Option<std.NonMaxU32>, is_negative: bool, has_strings: bool },
+    Class { items: ListId, operation: SetOperation, is_negative: bool, has_strings: bool },
+    Range { first: u32, last: u32 },
+    /// `\q{ab|c}`
+    Strings { strings: ListId },
+    String { characters: ListId },
+
+    Group { body: PieceId, index: u32, name: Option<std.NonMaxU32> },
+    PlainGroup { body: PieceId, added: Modifiers, removed: Modifiers },
+    Reference { index: u32 },
+    NamedReference { name: u32 },
+}
+
+/// The AST of a RegExp pattern. Children come before their parent, and the last piece is the root.
+pub struct Pattern {
+    priv pieces: Vec<Piece> = [],
+    // As in `Tree`.
+    priv lists: Vec<PieceId> = [],
+    /// The number of capturing groups.
+    pub group_count: u32 = 0,
+}
+
+/// All pieces, children before their parent. A `PieceId` is an index into this slice.
+pub fn Pattern.pieces(pattern: Pattern) -> [Piece] { pattern.pieces.view_of() }
+
+/// The storage of all lists, in the format of `Tree.lists`.
+pub fn Pattern.lists(pattern: Pattern) -> [PieceId] { pattern.lists.view_of() }
+
+/// The piece with this id. An id from another pattern gives an unrelated piece or traps.
+pub fn Pattern.piece(pattern: Pattern, id: PieceId) -> view Piece {
+    pattern.pieces[id.index()]
+}
+
+/// The items of a list. An id from another pattern gives unrelated items or traps.
+pub fn Pattern.list(pattern: Pattern, id: ListId) -> [PieceId] {
+    let from = id.index() + 1
+    let len = pattern.lists[from - 1].index()
+    pattern.lists[from..from + len]
+}

@@ -1,0 +1,241 @@
+namespace lava
+
+// Every scope but that of the program.
+@inline(never)
+priv fn close_scope<L: Language>(mut binder: Binder, tree: Tree) {
+    let first_symbol = binder.symbols.len()
+    let closed = binder.frame
+    let end_lexical = close_frame<L>(mut binder, tree, first_symbol)
+    let outer = binder.outer.len() - 1
+    binder.frame = binder.outer[outer]
+    binder.outer.truncate(outer)
+    // https://tc39.es/ecma262/#sec-try-statement-static-semantics-early-errors, and the same for parameters.
+    if closed.kind == .FunctionBody {
+        binder.frame.first_inner = first_symbol.to_u32()
+        binder.frame.end_inner = end_lexical.to_u32()
+    } else if binder.frame.kind == .Catch && is_catch_body(binder, tree, closed.scope) {
+        binder.frame.first_inner = first_symbol.to_u32()
+        binder.frame.end_inner = binder.symbols.len().to_u32()
+    }
+}
+
+priv fn is_catch_body(binder: Binder, tree: Tree, scope: ScopeId) -> bool {
+    let outer = binder.scopes[binder.frame.scope.index()].node
+    let inner = binder.scopes[scope.index()].node
+    data_of(tree, outer) is .Catch { body, .. } && body == inner
+}
+
+@inline
+priv fn close_frame<L: Language>(mut binder: Binder, tree: Tree, first_symbol: u64) -> u64 {
+    if L.has_types() { return close_typed_declarations(mut binder, tree, first_symbol) }
+    close_declarations(mut binder, tree, first_symbol)
+}
+
+// Makes the symbols of the scope that ends. Gives the end of those that are not a `var`.
+priv fn close_declarations(mut binder: Binder, tree: Tree, first_symbol: u64) -> u64 {
+    let frame = binder.frame
+    if binder.lexicals.len() > frame.first_lexical { close_lexicals(mut binder, tree, first_symbol) }
+    let end_lexical = binder.symbols.len()
+    if takes_variables(frame.kind) {
+        if binder.variables.len() > frame.first_variable {
+            close_variables(mut binder, tree, first_symbol, end_lexical)
+        }
+    } else if !frame.is_strict && end_lexical > first_symbol {
+        hoist_functions(mut binder, first_symbol)
+    }
+    if frame.own_name is .Some(id) {
+        let node = tree.node(id)
+        let name = name_of_node(mut binder, node, node.data is .Binding { has_escape: true })
+        let kind: Symbol.Kind = if frame.kind == .Class { .ClassName } else { .FunctionName }
+        let _ = add_symbol(mut binder, name, .Some(id), kind)
+    }
+    let scope = frame.scope.index()
+    binder.scopes[scope].first_symbol = first_symbol.to_u32()
+    binder.scopes[scope].symbol_count = (binder.symbols.len() - first_symbol).to_u32()
+    binder.scopes[scope].end_reference = binder.references.len().to_u32()
+    end_lexical
+}
+
+@inline(always)
+priv fn add_symbol(mut binder: Binder, name: NameId, declaration: Option<NodeId>, kind: Symbol.Kind) -> SymbolId {
+    let index = binder.symbols.len()
+    let id: SymbolId = std.arena.Ordinal.of(index)
+    binder.symbols.push(Symbol { declaration, scope: binder.frame.scope, name, kind })
+    binder.names.all[name.raw.to_u64()].symbol = (index + 1).to_u32()
+    if declaration is .Some(node) { binder.links[node.index()] = index.to_u32() }
+    id
+}
+
+// https://tc39.es/ecma262/#sec-block-static-semantics-early-errors and the same rule of every other scope.
+priv fn close_lexicals(mut binder: Binder, tree: Tree, first_symbol: u64) {
+    let frame = binder.frame
+    for i in frame.first_inner..frame.end_inner {
+        let name = binder.symbols[i.to_u64()].name
+        binder.names.all[name.raw.to_u64()].symbol = i + 1
+    }
+    let i = binder.lexicals.len()
+    while i > frame.first_lexical {
+        i -= 1
+        let declared = binder.lexicals[i]
+        let symbol = binder.names.all[declared.name.raw.to_u64()].symbol
+        if symbol > first_symbol {
+            repeat_lexical(mut binder, tree, declared, (symbol - 1).to_u64())
+        } else {
+            // The first in the source has the first error with a `var`.
+            let variable = binder.names.all[declared.name.raw.to_u64()].variable
+            if variable > frame.first_variable && !takes_variables(frame.kind) {
+                check_variables(mut binder, tree, declared, variable)
+            }
+            if symbol > frame.first_inner && symbol <= frame.end_inner {
+                report_inner(mut binder, tree, (symbol - 1).to_u64())
+            }
+            let _ = add_symbol(mut binder, declared.name, .Some(declared.node), declared.kind)
+            if declared.is_special { binder.symbols[binder.symbols.len() - 1].is_plain_function = true }
+        }
+    }
+    binder.lexicals.truncate(frame.first_lexical.to_u64())
+}
+
+@cold
+priv fn report_inner(mut binder: Binder, tree: Tree, symbol: u64) {
+    if binder.symbols[symbol].declaration is .Some(id) {
+        report(mut binder, .DuplicateName, start_of(tree, id))
+    }
+}
+
+@cold
+priv fn repeat_lexical(mut binder: Binder, tree: Tree, declared: Declared, symbol: u64) {
+    let frame = binder.frame
+    let old = binder.symbols[symbol]
+    let may_repeat = match declared.kind {
+        .Parameter => old.kind == .Parameter && frame.may_repeat_parameters,
+        .Function => frame.kind == .Block && !frame.is_strict && old.is_plain_function && declared.is_special,
+        _ => false,
+    }
+    if !may_repeat { report(mut binder, .DuplicateName, start_of(tree, declared.node)) }
+    // The last one decides.
+    if old.declaration is .Some(node) { note_redeclaration(mut binder, symbol, node) }
+    binder.symbols[symbol].declaration = .Some(declared.node)
+    binder.links[declared.node.index()] = symbol.to_u32()
+}
+
+priv fn note_redeclaration(mut binder: Binder, symbol: u64, node: NodeId) {
+    binder.redeclarations.push(Redeclaration { symbol: std.arena.Ordinal.of(symbol), node })
+}
+
+// A `var` can not pass through a scope that declares its name.
+@cold
+priv fn check_variables(mut binder: Binder, tree: Tree, declared: Declared, last: u32) {
+    // https://tc39.es/ecma262/#sec-variablestatements-in-catch-blocks
+    if binder.frame.kind == .Catch && binder.frame.is_simple { return }
+    let at = last
+    while at > binder.frame.first_variable {
+        let variable = binder.variables[(at - 1).to_u64()]
+        if variable.is_hoisted {
+            binder.variables[(at - 1).to_u64()].is_dropped = true
+        } else {
+            let later = std.num.max(start_of(tree, declared.node), start_of(tree, variable.node))
+            report(mut binder, .DuplicateName, later)
+        }
+        at = variable.previous
+    }
+}
+
+// https://tc39.es/ecma262/#sec-block-level-function-declarations-web-legacy-compatibility-semantics
+priv fn hoist_functions(mut binder: Binder, first_symbol: u64) {
+    for i in first_symbol..binder.symbols.len() {
+        let symbol = binder.symbols[i]
+        if symbol.is_plain_function && symbol.declaration is .Some(node) {
+            push_variable(mut binder, Declared { name: symbol.name, node, kind: .Var, is_hoisted: true })
+        }
+    }
+}
+
+// The functions and each `var` of a scope that takes them, after its other declarations, which end at `end_lexical`.
+priv fn close_variables(mut binder: Binder, tree: Tree, first_symbol: u64, end_lexical: u64) {
+    let first = binder.frame.first_variable
+    let around: Option<Set<NameId>> = .None
+    let i = binder.variables.len()
+    while i > first {
+        i -= 1
+        let declared = binder.variables[i]
+        let name = declared.name.raw.to_u64()
+        let symbol = binder.names.all[name].symbol
+        binder.names.all[name].variable = declared.previous
+        if declared.is_hoisted {
+            if around is .None { around = .Some(names_around(mut binder, tree)) }
+            if around is .Some(names) && !names.contains(declared.name) {
+                end_hoisted(mut binder, declared, first_symbol, end_lexical)
+            }
+        } else if symbol > first_symbol {
+            repeat_variable(mut binder, tree, declared, (symbol - 1).to_u64())
+        } else {
+            let _ = add_symbol(mut binder, declared.name, .Some(declared.node), declared.kind)
+        }
+    }
+    binder.variables.truncate(first.to_u64())
+}
+
+priv fn repeat_variable(mut binder: Binder, tree: Tree, declared: Declared, symbol: u64) {
+    let old = binder.symbols[symbol]
+    let is_lexical = match old.kind {
+        .Let | .Const | .Class | .Import => true,
+        .Function => is_module(binder, tree),
+        _ => false,
+    }
+    if is_lexical {
+        let other = if old.declaration is .Some(id) { start_of(tree, id) } else { 0 }
+        report(mut binder, .DuplicateName, std.num.max(other, start_of(tree, declared.node)))
+    }
+    // The last function gives the value.
+    if declared.kind == .Function {
+        if old.declaration is .Some(node) { note_redeclaration(mut binder, symbol, node) }
+        binder.symbols[symbol].kind = .Function
+        binder.symbols[symbol].declaration = .Some(declared.node)
+    } else {
+        note_redeclaration(mut binder, symbol, declared.node)
+    }
+    binder.links[declared.node.index()] = symbol.to_u32()
+}
+
+@cold
+priv fn end_hoisted(mut binder: Binder, declared: Declared, first_symbol: u64, end_lexical: u64) {
+    if declared.is_dropped { return }
+    let name = declared.name.raw.to_u64()
+    let inner = binder.links[declared.node.index()]
+    if binder.names.all[name].symbol <= first_symbol {
+        let _ = add_symbol(mut binder, declared.name, .Some(declared.node), .Var)
+        // The node stays the declaration of the function in its block.
+        binder.links[declared.node.index()] = inner
+    }
+    let symbol = (binder.names.all[name].symbol - 1).to_u64()
+    // Before are the parameters and what a `var` can not repeat.
+    if symbol >= end_lexical { binder.symbols[inner.to_u64()].hoisted = .Some(std.arena.Ordinal.of(symbol)) }
+}
+
+// https://tc39.es/ecma262/#sec-functiondeclarationinstantiation: the names that no function of a block is hoisted over
+// and that are not symbols of the scope that ends: the parameters around a `FunctionBody`, and `arguments`.
+priv fn names_around(mut binder: Binder, tree: Tree) -> Set<NameId> {
+    let names: Set<NameId> = Set.new()
+    let frame = binder.frame
+    let id = if frame.kind == .FunctionBody { binder.outer[binder.outer.len() - 1].scope } else { frame.scope }
+    let function = binder.scopes[id.index()]
+    if function.kind == .Function { let _ = names.insert(ARGUMENTS) }
+    if frame.kind != .FunctionBody { return names }
+    let rest: Vec<NodeId> = match data_of(tree, function.node) {
+        .FunctionDeclaration { signature, .. }
+        | .FunctionExpression { signature, .. }
+        | .Arrow { signature, .. } => [signature],
+        _ => [],
+    }
+    while rest.try_pop() is .Some(id) {
+        let node = tree.node(id)
+        match node.data {
+            .Binding { has_escape } => { let _ = names.insert(name_of_node(mut binder, node, has_escape)) },
+            // What they declare is not a parameter of this function.
+            .FunctionExpression { .. } | .Arrow { .. } | .ClassExpression { .. } => (),
+            _ => tree.children_into(id, mut rest),
+        }
+    }
+    names
+}

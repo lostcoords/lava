@@ -1,0 +1,242 @@
+namespace lava
+
+priv fn parse_class(mut parser: Parser, form: FunctionForm) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let outer = parser.context
+    // A level of its own: a member goes through many functions before the next expression or statement counts.
+    descend(mut parser)?
+    parser.context.is_strict = !parser.is_ambient
+    step(mut parser)?
+    let name: Option<NodeId> = .None
+    let has_no_name = parser.token.kind is .Extends | .LeftBrace
+        || (parser.is_typescript && parser.token.kind is .Less | .Implements)
+    if form == .Declaration || !has_no_name { name = .Some(parse_name(mut parser, .Binding)?) }
+    let parent: Option<NodeId> = .None
+    if parser.is_typescript {
+        let (head, has_parent) = parse_class_head(mut parser)?
+        parent = head
+        parser.context.has_parent_class = has_parent
+    } else {
+        if eat(mut parser, .Extends)? { parent = .Some(parse_parent(mut parser)?) }
+        parser.context.has_parent_class = parent is .Some(_)
+    }
+    let members = parse_members(mut parser)?
+    ascend(mut parser)
+    parser.context = outer
+    if form != .Expression { parser.declares = true }
+    let data: Node.Data = if form == .Expression {
+        .ClassExpression { name, parent, members }
+    } else {
+        .ClassDeclaration { name, parent, members }
+    }
+    finish(mut parser, start, data)
+}
+
+// https://tc39.es/ecma262/#prod-ClassHeritage
+priv fn parse_parent(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    descend(mut parser)?
+    let first = parse_primary(mut parser)?
+    ascend(mut parser)
+    parse_operators(mut parser, .Member, .Nothing, start, first)?
+}
+
+priv fn parse_members(mut parser: Parser) -> ListId fails { Error } {
+    let from = parser.pending.len()
+    let first_declared = parser.privates.declared.len()
+    let first_used = parser.privates.used.len()
+    parser.privates.depth += 1
+    expect(mut parser, .LeftBrace)?
+    if parser.recovers {
+        recover_items(mut parser, .Members)?
+    } else {
+        while parser.token.kind != .RightBrace {
+            if eat(mut parser, .Semicolon)? { continue }
+            let member = parse_member(mut parser)?
+            parser.pending.push(member)
+        }
+    }
+    check_constructors(mut parser, from)?
+    parser.privates.depth -= 1
+    end_privates(mut parser.privates, parser.source, first_declared, first_used)?
+    // `recover_items` has said that it is missing.
+    if parser.token.kind == .RightBrace { step(mut parser)? }
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+// A class has at most one. Its members are in `pending`, from `from`.
+priv fn check_constructors(mut parser: Parser, from: u64) fails { Error } {
+    let has_constructor = false
+    for i in from..parser.pending.len() {
+        let member = parser.pending[i]
+        if !is_constructor(parser.tree, member) { continue }
+        if has_constructor { refuse(mut parser, parser.tree.node(member).start, .InvalidConstructor)? }
+        has_constructor = true
+    }
+}
+
+priv fn parse_member(mut parser: Parser) -> NodeId fails { Error } {
+    if parser.token.kind == .At { parse_decorated_member(mut parser)? } else { parse_class_member(mut parser)? }
+}
+
+priv fn is_constructor(tree: Tree, member: NodeId) -> bool {
+    match tree.node(member).data {
+        .Method { kind: .Constructor, .. } => true,
+        .Modified { item, .. } => is_constructor(tree, item),
+        _ => false,
+    }
+}
+
+priv fn parse_class_member(mut parser: Parser) -> NodeId fails { Error } {
+    if parser.is_typescript { return parse_typed_member(mut parser)? }
+    let start = parser.token.start
+    let word = parser.token
+    let is_static = false
+    if word.kind == .Static {
+        step(mut parser)?
+        if parser.token.kind == .LeftBrace { return parse_static_block(mut parser, start)? }
+        if ends_key(parser.token.kind) { return end_member(mut parser, start, .Some(word), Member {})? }
+        is_static = true
+        word = parser.token
+    }
+    parse_member_head(mut parser, start, word, Member { is_static })?
+}
+
+// What is known of a member before its name.
+@derive(Copy)
+priv struct Member {
+    head: MethodHead = MethodHead {},
+    is_static: bool = false,
+    is_accessor: bool = false,
+    must_be_method: bool = false,
+    modifiers: TypeModifiers = TypeModifiers {},
+}
+
+priv fn parse_member_head(mut parser: Parser, start: u32, word: Token, known: Member) -> NodeId fails { Error } {
+    let member = known
+    if !(word.kind is .Get | .Set | .Async | .Star | .Accessor) {
+        return end_member(mut parser, start, .None, member)?
+    }
+    step(mut parser)?
+    if word.kind == .Star {
+        member.head.function = .Generator
+        member.must_be_method = true
+        return end_member(mut parser, start, .None, member)?
+    }
+    let is_key = ends_key(parser.token.kind) || (parser.token.after_line_break && word.kind is .Async | .Accessor)
+    if is_key { return end_member(mut parser, start, .Some(word), member)? }
+    if word.kind == .Accessor {
+        member.is_accessor = true
+    } else {
+        // A field may be called `get`: `get` and a generator on the next line.
+        let is_field = parser.token.kind == .Star && word.kind != .Async
+        if is_field { return end_member(mut parser, start, .Some(word), member)? }
+        member.head = parse_method_head(mut parser, word)?
+        member.must_be_method = true
+    }
+    end_member(mut parser, start, .None, member)?
+}
+
+// `name` is the word that was read as something else first.
+priv fn end_member(mut parser: Parser, start: u32, name: Option<Token>, member: Member) -> NodeId fails { Error } {
+    let word = name ?? parser.token
+    let is_computed = name is .None && word.kind == .LeftBracket
+    let is_static = member.is_static
+    let key = if name is .Some(known) {
+        push_node(mut parser.tree, known.start, known.end, .Name { has_escape: false })
+    } else if word.kind == .PrivateName {
+        parser.privates.declared.push(private_member(word, member))
+        leaf(mut parser, .PrivateName { has_escape: parser.token.needs_decoding })?
+    } else {
+        parse_key(mut parser)?
+    }
+    let has_its_name = !is_computed && is_key(parser.source, word, b"constructor")?
+    let is_constructor = has_its_name && !is_static
+    // https://tc39.es/ecma262/#sec-class-definitions-static-semantics-early-errors
+    if is_static && !is_computed && !parser.is_ambient && is_key(parser.source, word, b"prototype")? {
+        refuse(mut parser, word.start, .StaticPrototype)?
+    }
+    if parser.is_typescript { key = end_typed_key(mut parser, word.start, key, is_computed)? }
+    let is_private_constructor = word.kind == .PrivateName && private_text(parser.source, word.start)? == "constructor"
+    if is_private_constructor { refuse(mut parser, word.start, .InvalidConstructor)? }
+    if parser.token.kind is .LeftParen | .Less || member.must_be_method {
+        let kind: MethodKind = if is_constructor { .Constructor } else { member.head.kind }
+        let is_plain = member.head.kind == .Method && member.head.function == .Normal
+        if is_constructor && !is_plain { refuse(mut parser, word.start, .InvalidConstructor)? }
+        let has_super_call = kind == .Constructor && parser.context.has_parent_class
+        let first = parser.token.start
+        let (signature, body) = parse_method_parts(mut parser, member.head, has_super_call)?
+        let .Some(body) = body else {
+            return end_method_signature(mut parser, start, key, signature, kind, is_computed, member)?
+        }
+        let function = finish(mut parser, first, .FunctionExpression { name: .None, signature, body })
+        return finish(mut parser, start, .Method { key, function, kind, is_computed, is_static })
+    }
+    if has_its_name { refuse(mut parser, word.start, .InvalidConstructor)? }
+    let value = parse_field_value(mut parser)?
+    if parser.is_typescript { check_typed_field(parser, key, value is .Some(_), member)? }
+    end_statement(mut parser)?
+    finish(mut parser, start, .Field { key, value, is_computed, is_static, is_accessor: member.is_accessor })
+}
+
+priv fn private_member(word: Token, member: Member) -> PrivateMember {
+    let kind: PrivateKind = match member.head.kind {
+        .Get => .Getter,
+        .Set => .Setter,
+        .Method | .Constructor => .Other,
+    }
+    PrivateMember { at: word.start, kind, is_static: member.is_static }
+}
+
+priv fn text_of(source: [u8], token: Token) -> [u8] {
+    source[token.start.to_u64()..token.end.to_u64()]
+}
+
+// Whether the property that `word` names is called `name`. It may be written as a string or with escapes.
+priv fn is_key(source: [u8], word: Token, name: [u8]) -> bool fails { Error } {
+    let is_string = word.kind == .StringLiteral
+    if !is_string && !is_name(word.kind) { return false }
+    if !word.needs_decoding {
+        let text = text_of(source, word)
+        return if is_string { text[1..text.len() - 1] == name } else { text == name }
+    }
+    plain_key(source, word)?.view_of() == name
+}
+
+priv fn plain_key(source: [u8], word: Token) -> std.bytes.Bytes fails { Error } {
+    if word.kind == .StringLiteral { plain_string(source, word) } else { plain_word(source, word.start.to_u64())? }
+}
+
+// https://tc39.es/ecma262/#prod-FieldDefinition
+priv fn parse_field_value(mut parser: Parser) -> Option<NodeId> fails { Error } {
+    if !eat(mut parser, .Assign)? { return .None }
+    let outer = parser.context
+    parser.context = FIELD
+    let value = parse_expression<Fresh>(mut parser, .Assignment)?
+    parser.context = outer
+    .Some(value)
+}
+
+// https://tc39.es/ecma262/#sec-runtime-semantics-classfielddefinitionevaluation: a field is read as a method.
+priv const FIELD: Context = Context {
+    is_strict: true,
+    has_new_target: true,
+    has_super_property: true,
+    refuses_arguments: true,
+}
+
+priv fn parse_static_block(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let outer = parser.context
+    parser.context = Context { refuses_await: true, ..FIELD }
+    let base = parser.labels.base
+    parser.labels.base = parser.labels.open.len()
+    step(mut parser)?
+    let from = parser.pending.len()
+    let declares = parser.declares
+    let body = parse_statements(mut parser, from)?
+    parser.declares = declares
+    parser.context = outer
+    parser.labels.base = base
+    step(mut parser)?
+    finish(mut parser, start, .StaticBlock { body })
+}

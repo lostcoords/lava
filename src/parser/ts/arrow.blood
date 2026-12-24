@@ -1,0 +1,246 @@
+namespace lava
+
+// What was read between two parentheses. The items are in `pending`.
+@derive(Copy)
+priv struct Cover {
+    from: u64,
+    // The first item is one that only parameters have, so no other reading is tried.
+    is_sure: bool = false,
+    must_be_arrow: bool = false,
+}
+
+// `(a, b)` where an arrow may start, or `async (a, b)` when `word` is that `async`.
+priv fn parse_cover(mut parser: Parser, word: Option<Token>, least: Power, stop: Stop) -> NodeId fails { Error } {
+    let at = parser.token.start
+    let start = if word is .Some(async) { async.start } else { at }
+    let kind: FunctionKind = if word is .Some(_) { .Async } else { .Normal }
+    let before = checkpoint(parser)
+    let cover = parse_cover_items(mut parser)?
+    let inner: Stop = if cover.is_sure && stop == .Colon { .Nothing } else { stop }
+    if parser.token.kind == .Colon {
+        let is_arrow = cover.is_sure || (!was_wrong(parser, at) && (cover.must_be_arrow || has_return_type(mut parser)))
+        if is_arrow {
+            if cover.is_sure {
+                let arrow = end_cover_arrow(mut parser, at, start, cover, kind, inner)?
+                return end_low_expression(mut parser, least, stop, start, arrow)?
+            }
+            let head: Option<NodeId> = try { .Some(end_signature(mut parser, at, cover.from, kind)?) } catch {
+                Error { .. } => .None,
+            }
+            // The type and the `=>` were seen, so an error in the body is one in any reading.
+            let arrow: Option<NodeId> = if head is .Some(signature) {
+                .Some(parse_arrow(mut parser, start, signature, kind, inner)?)
+            } else {
+                .None
+            }
+            // In the middle of `a ? b : c` another `:` must follow.
+            if stop != .Colon || parser.token.kind == .Colon {
+                if arrow is .Some(found) { return end_low_expression(mut parser, least, stop, start, found)? }
+            }
+            note_wrong(mut parser, at)
+            rewind(mut parser, before)
+            return parse_cover(mut parser, word, least, stop)?
+        }
+        note_wrong(mut parser, at)
+    }
+    if parser.token.kind == .Arrow {
+        let arrow = end_cover_arrow(mut parser, at, start, cover, kind, inner)?
+        return end_low_expression(mut parser, least, stop, start, arrow)?
+    }
+    if word is .Some(async) {
+        let callee = add_name(mut parser, async, .Reference)?
+        refuse_parameters(parser, cover.from)?
+        let arguments = close_list(mut parser.tree, mut parser.pending, cover.from)
+        let call = finish(mut parser, start, .Call { callee, arguments, is_optional: false })
+        return parse_operators(mut parser, least, stop, start, call)?
+    }
+    if cover.must_be_arrow { fail unexpected(parser) }
+    let group = end_parenthesized(mut parser, start, cover.from)
+    parse_operators(mut parser, least, stop, start, group)?
+}
+
+// Parameters or expressions, to past the `)`.
+priv fn parse_cover_items(mut parser: Parser) -> Cover fails { Error } {
+    let cover = Cover { from: parser.pending.len() }
+    step(mut parser)?
+    if parser.token.kind == .RightParen {
+        step(mut parser)?
+        return Cover { is_sure: true, must_be_arrow: true, ..cover }
+    }
+    loop {
+        let is_first = parser.pending.len() == cover.from
+        let item = parse_cover_item(mut parser)?
+        parser.pending.push(item)
+        let is_spread = parser.tree.node(item).data is .Spread { .. } | .Rest { .. }
+        let is_typed = is_typed_item(parser.tree, item)
+        if is_first && (is_spread || (is_typed && !has_pattern(parser.tree, item))) { cover.is_sure = true }
+        cover.must_be_arrow = cover.must_be_arrow || is_spread || is_typed
+        if parser.token.kind == .RightParen { break }
+        // Nothing follows a rest, not even a comma. Without a type `to_pattern` finds it.
+        if parser.tree.node(item).data is .Rest { .. } {
+            fail Error { at: parser.tree.node(item).start, kind: .InvalidTarget }
+        }
+        expect(mut parser, .Comma)?
+        if parser.token.kind == .RightParen {
+            cover.must_be_arrow = true
+            break
+        }
+    }
+    step(mut parser)?
+    cover
+}
+
+priv fn parse_cover_item(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let marks = parser.guesses.open_marks
+    let item = parse_item(mut parser)?
+    let data = parser.tree.node(item).data
+    let is_typed = data is .Typed { .. }
+    if is_typed {
+        // This is the parameter that the mark needs.
+        parser.guesses.open_marks = marks
+    } else if parser.token.kind == .Colon {
+        item = parse_cover_type(mut parser, start, item)?
+    } else {
+        return item
+    }
+    if parser.token.kind != .Assign || parser.tree.node(item).data is .Rest { .. } { return item }
+    if is_typed { fail Error { at: start, kind: .OptionalWithValue } }
+    parse_default(mut parser, start, item)?
+}
+
+// At the `:` after an item.
+priv fn parse_cover_type(mut parser: Parser, start: u32, item: NodeId) -> NodeId fails { Error } {
+    match data_of(parser.tree, item) {
+        .Reference { .. } | .Object { .. } | .Array { .. } => parse_annotation(mut parser, start, item)?,
+        .This => {
+            // It is the last node, and a parent comes after its children.
+            parser.tree.nodes.truncate(item.index())
+            end_this_parameter(mut parser, start)?
+        },
+        .Spread { argument } => {
+            parser.tree.nodes.truncate(item.index())
+            let target = parse_annotation(mut parser, parser.tree.node(argument).start, argument)?
+            finish(mut parser, start, .Rest { target })
+        },
+        _ => fail unexpected(parser),
+    }
+}
+
+priv fn is_typed_item(tree: Tree, item: NodeId) -> bool {
+    match tree.node(item).data {
+        .Typed { .. } | .ThisParameter { .. } => true,
+        .Default { target, .. } => tree.node(target).data is .Typed { .. },
+        _ => false,
+    }
+}
+
+priv fn has_pattern(tree: Tree, item: NodeId) -> bool {
+    match tree.node(item).data {
+        .Typed { target, .. } | .Default { target, .. } => has_pattern(tree, target),
+        .Object { .. } | .Array { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn refuse_parameters(parser: Parser, from: u64) fails { Error } {
+    for item in parser.pending[from..] {
+        let is_parameter = is_typed_item(parser.tree, item) || parser.tree.node(item).data is .Rest { .. }
+        if is_parameter { fail unexpected(parser) }
+    }
+}
+
+// At the `:` after `(a)`: whether a type and `=>` follow.
+priv fn has_return_type(mut parser: Parser) -> bool {
+    let before = checkpoint(parser)
+    let recovers = stop_recovery(mut parser)
+    let has_type = try {
+        let _ = parse_return_type(mut parser)?
+        parser.token.kind == .Arrow && !parser.token.after_line_break
+    } catch {
+        Error { .. } => false,
+    }
+    parser.recovers = recovers
+    rewind(mut parser, before)
+    has_type
+}
+
+// At `=>` or at the `:` of the return type.
+priv fn end_cover_arrow(
+    mut parser: Parser,
+    at: u32,
+    start: u32,
+    cover: Cover,
+    kind: FunctionKind,
+    stop: Stop,
+) -> NodeId fails { Error } {
+    let signature = end_signature(mut parser, at, cover.from, kind)?
+    if parser.token.kind != .Arrow { fail expected(parser, .Arrow) }
+    parse_arrow(mut parser, start, signature, kind, stop)?
+}
+
+// Turns an item between the parentheses into a parameter.
+priv fn to_parameter(mut parser: Parser, item: NodeId) fails { Error } {
+    match data_of(parser.tree, item) {
+        .Typed { target, .. } => to_pattern(mut parser, target, .Binding)?,
+        .ThisParameter { .. } => (),
+        .Default { target, .. } | .Rest { target } => to_parameter(mut parser, target)?,
+        _ => to_pattern(mut parser, item, .Binding)?,
+    }
+}
+
+// At the `<` of `<T>(a) => b`, or none when it is not one.
+priv fn guess_generic_arrow(
+    mut parser: Parser,
+    start: u32,
+    kind: FunctionKind,
+    stop: Stop,
+) -> Option<NodeId> fails { Error } {
+    // Not at the `<`: after `async` it may start the types of a call.
+    if was_wrong(parser, start) { return .None }
+    if parser.has_jsx && !starts_jsx_arrow(mut parser)? { return .None }
+    let before = checkpoint(parser)
+    let head: Option<NodeId> = try { parse_arrow_head(mut parser, kind)? } catch { Error { .. } => .None }
+    if head is .Some(signature) {
+        let has_type = parser.tree.node(signature).data is .Signature { returns: .Some(_), .. }
+        let arrow = parse_arrow(mut parser, start, signature, kind, stop)?
+        if stop != .Colon || !has_type || parser.token.kind == .Colon { return .Some(arrow) }
+    }
+    note_wrong(mut parser, start)
+    rewind(mut parser, before)
+    .None
+}
+
+// `isParenthesizedArrowFunctionExpression`: `<T>` is an element, `<T,>` and `<T extends A>` are not.
+priv fn starts_jsx_arrow(mut parser: Parser) -> bool fails { Error } {
+    // For most elements the byte after the first word tells it: neither `,` nor `=`, nor the `e` of `extends`.
+    let at = parser.token.end
+    let end = word_end(parser.source, at.to_u64())
+    if end > at.to_u64() && parser.source[at.to_u64()..end] != b"const" {
+        let next = byte_after(parser, end.to_u32())?
+        if !(next is ',' | '=' | 'e' | '\\') && next < 0x80 { return false }
+    }
+    let before = checkpoint(parser)
+    step(mut parser)?
+    let _ = eat(mut parser, .Const)?
+    let has_name = is_identifier(parser.token.kind)
+    if has_name { step(mut parser)? }
+    let is_arrow = has_name && match parser.token.kind {
+        .Comma | .Assign => true,
+        .Extends => !(byte_after(parser, parser.token.end)? is '=' | '>' | '/'),
+        _ => false,
+    }
+    rewind(mut parser, before)
+    is_arrow
+}
+
+priv fn parse_arrow_head(mut parser: Parser, kind: FunctionKind) -> Option<NodeId> fails { Error } {
+    let outer = parser.context
+    let start = parser.token.start
+    if byte_after(parser, parser.token.end)? == '>' { return .None }
+    if kind == .Async { parser.context.has_await = true }
+    let signature = parse_signature(mut parser, kind, .Colon)?
+    parser.context = outer
+    if parser.last_suspension is .Some(at) && at >= start { return .None }
+    if parser.token.kind == .Arrow { .Some(signature) } else { .None }
+}

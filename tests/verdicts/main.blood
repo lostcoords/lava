@@ -1,0 +1,47 @@
+namespace lava.verdicts
+
+priv struct Tally {
+    right: u64 = 0,
+    refused: Vec<str> = [],
+    accepted: Vec<str> = [],
+}
+
+priv fn accept(source: [u8], goal: lava.Goal) fails { lava.Error } {
+    let tree = lava.parse(source, lava.Options { goal })?
+    let _ = lava.analyze(tree)?
+}
+
+priv fn judge(line: str, mut tally: Tally) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = line.split(" ")
+    let goal: lava.Goal = if parts[0] == "Module" { .Module } else { .Script }
+    let source = std.bytes.Bytes.new()
+    if parts[1] == "strict" { source.push_str("\"use strict\";\n") }
+    source.push_bytes(std.sys.Fs.read(parts[3])?)
+    let is_accepted = (try accept(source.view_of(), goal)).is_ok()
+    if is_accepted == (parts[2] == "accept") {
+        tally.right += 1
+    } else if is_accepted {
+        tally.accepted.push("accepts $line")
+    } else {
+        tally.refused.push("refuses $line")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let failed = false
+    let wrong: Vec<str> = []
+    let cases = std.sys.Fs.read_text("target/verdicts/list.txt")?.lines()
+    for goal in ["Script", "Module"] {
+        let tally = Tally {}
+        for line in cases {
+            if line.starts_with(goal) { judge(line, mut tally)? }
+        }
+        let (refused, accepted) = (tally.refused.len(), tally.accepted.len())
+        std.sys.Stdio.write_out("$goal: ${tally.right} right, refuses $refused valid, accepts $accepted invalid\n")?
+        failed = failed || refused > 0 || accepted > 0
+        for line in tally.refused { wrong.push(line.clone()) }
+        for line in tally.accepted { wrong.push(line.clone()) }
+    }
+    std.sys.write_text("target/verdicts/wrong.txt", std.text.join(wrong, "\n"))?
+    if failed { 1 } else { 0 }
+}

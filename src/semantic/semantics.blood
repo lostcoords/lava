@@ -1,0 +1,289 @@
+namespace lava
+
+/// The index of a scope in `Semantics.scopes`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct ScopeId { priv raw: std.NonMaxU32 }
+
+/// The index of a symbol in `Semantics.symbols`.
+@derive(Copy, Eq, Hash, Show, std.arena.Ordinal)
+pub struct SymbolId { priv raw: std.NonMaxU32 }
+
+/// The index of a reference in `Semantics.references`.
+@derive(Copy, Eq, Show, std.arena.Ordinal)
+pub struct ReferenceId { priv raw: std.NonMaxU32 }
+
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Scope.Kind {
+    Program,
+    Function,
+    Arrow,
+    /// The body of a function with non-simple parameters, such as `(a = 1)`. The parameters are in the `Function` or
+    /// `Arrow` scope around it, and cannot refer to declarations of the body.
+    FunctionBody,
+    Class,
+    /// The initializer of a class field, which is evaluated like a method body.
+    Field,
+    StaticBlock,
+    /// A block, `switch` or `for` statement, or a function that is the direct branch of an `if`. A block, `switch` or
+    /// `for` only has a scope if it declares something other than a `var`.
+    Block,
+    Catch,
+
+    // From here only in TypeScript.
+
+    /// The body of a namespace. In `namespace A.B { }`, `A` also has a scope of this kind, whose node is the name `A`.
+    Namespace,
+    Enum,
+    /// Only for an interface with type parameters.
+    Interface,
+    /// Only for a type alias with type parameters.
+    TypeAlias,
+    /// A function type, a function or method without a body, or a call, construct or index signature.
+    Signature,
+    /// A conditional type, from the type after `extends` to the end of the true branch: where `infer` names are
+    /// visible.
+    Conditional,
+    Mapped,
+}
+
+@repr(C)
+@derive(Copy, Show)
+pub struct Scope {
+    /// The node that opens the scope.
+    pub node: NodeId,
+    /// `.None` for the program scope.
+    pub parent: Option<ScopeId>,
+    priv first_symbol: u32 = 0,
+    priv symbol_count: u32 = 0,
+    priv first_reference: u32 = 0,
+    priv end_reference: u32 = 0,
+    pub kind: Scope.Kind,
+    pub is_strict: bool,
+    /// True if the scope or a scope inside it contains a call `eval(...)`. Such a call is a direct `eval` if `eval` is
+    /// the built-in function at run time.
+    pub has_direct_eval: bool = false,
+}
+
+/// How a symbol is declared.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Symbol.Kind {
+    Var,
+    Let,
+    /// `const`, `using` or `await using`.
+    Const,
+    Class,
+    Function,
+    Parameter,
+    CatchParameter,
+    Import,
+    /// The name of a function expression, declared in the scope of the function itself.
+    FunctionName,
+    /// The name of a class, declared in the scope of the class itself. A class declaration also has a `Class` symbol in
+    /// the enclosing scope.
+    ClassName,
+
+    // From here only in TypeScript.
+
+    Enum,
+    EnumMember,
+    Namespace,
+    Interface,
+    TypeAlias,
+    /// Also the name after `infer`, and the key of a mapped type.
+    TypeParameter,
+}
+
+/// The set of meanings that a name has or is looked up with: value, type and namespace. In TypeScript, a class is a
+/// value and a type, and an import has all three because its declaration is in another module. In JavaScript every name
+/// is only a value.
+@repr(C)
+@derive(Copy, Eq, Hash, Show)
+pub struct Meanings { priv bits: u8 }
+
+pub const Meanings.VALUE: Meanings = Meanings { bits: 1 }
+pub const Meanings.TYPE: Meanings = Meanings { bits: 2 }
+/// The meaning of `A` in the type `A.B`.
+pub const Meanings.NAMESPACE: Meanings = Meanings { bits: 4 }
+pub const Meanings.ALL: Meanings = Meanings { bits: 7 }
+
+/// True if `a` and `b` have a meaning in common.
+@inline
+pub fn Meanings.meets(a: Meanings, b: Meanings) -> bool { a.bits & b.bits != 0 }
+
+/// A name declared in a scope. Repeated declarations of the name share one symbol, and so do TypeScript declarations
+/// that merge, such as an interface and a variable.
+@repr(C)
+@derive(Copy, Show)
+pub struct Symbol {
+    /// The node of the declared name: a `Binding`, or the name of an enum member or nested namespace. Of several
+    /// declarations, this is the one that `kind` describes; for functions and parameters, the last one. `.None` for a
+    /// name from the `parameters` of `analyze`.
+    pub declaration: Option<NodeId>,
+    pub scope: ScopeId,
+    /// For a function declared in a block in sloppy mode: the `var` of the enclosing function or script that also
+    /// receives the function.
+    /// https://tc39.es/ecma262/#sec-block-level-function-declarations-web-legacy-compatibility-semantics
+    pub hoisted: Option<SymbolId> = .None,
+    /// The first reference in source order. `Reference.next` links to the others.
+    pub first_reference: Option<ReferenceId> = .None,
+    priv name: NameId,
+    /// The kind of the declaration that provides the value, or of the first declaration if none does.
+    pub kind: Symbol.Kind,
+    pub meanings: Meanings = Meanings.VALUE,
+    // Neither async nor a generator.
+    priv is_plain_function: bool = false,
+}
+
+/// A use of a name, by a `Reference` or `TypeName` node.
+@repr(C)
+@derive(Copy, Show)
+pub struct Reference {
+    pub node: NodeId,
+    pub scope: ScopeId,
+    /// `.None` if no declaration was found, as for a global or the implicit `arguments` of a function.
+    pub symbol: Option<SymbolId> = .None,
+    /// The next reference to the same symbol, in source order.
+    pub next: Option<ReferenceId> = .None,
+    priv name: NameId,
+}
+
+/// A declaration of a symbol other than `Symbol.declaration`, as in `var a; var a`.
+@repr(C)
+@derive(Copy, Show)
+pub struct Redeclaration {
+    pub symbol: SymbolId,
+    pub node: NodeId,
+}
+
+priv fn check_record_sizes() -> bool {
+    assert std.mem.size_of<Scope>() == 28
+    assert std.mem.size_of<Symbol>() == 24
+    assert std.mem.size_of<Reference>() == 20
+    true
+}
+
+priv const HAS_RECORD_SIZES: bool = check_record_sizes()
+
+/// The scopes, symbols and references of a tree. Ids are only valid for the `Semantics` that they came from.
+pub struct Semantics {
+    priv names: Names,
+    priv scopes: Vec<Scope>,
+    priv symbols: Vec<Symbol>,
+    priv references: Vec<Reference>,
+    priv redeclarations: Vec<Redeclaration>,
+    // What each reference asks for. Empty for JavaScript, where all ask for a value.
+    priv meanings: Vec<Meanings>,
+    // For each node the index of its scope, symbol or reference. The kind of the node says which.
+    priv links: Vec<u32>,
+}
+
+priv const NO_LINK: u32 = std.u32.MAX
+
+/// All scopes. The program scope is the first, and a scope comes after its parent.
+pub fn Semantics.scopes(semantics: Semantics) -> [Scope] {
+    semantics.scopes.view_of()
+}
+
+/// All symbols. The symbols of one scope are adjacent.
+pub fn Semantics.symbols(semantics: Semantics) -> [Symbol] {
+    semantics.symbols.view_of()
+}
+
+/// All references, in reverse source order.
+pub fn Semantics.references(semantics: Semantics) -> [Reference] {
+    semantics.references.view_of()
+}
+
+/// All declarations other than `Symbol.declaration`, in no particular order.
+pub fn Semantics.redeclarations(semantics: Semantics) -> [Redeclaration] {
+    semantics.redeclarations.view_of()
+}
+
+/// The meanings that a reference is looked up with. `export { a }` looks up all three.
+pub fn Semantics.meanings_of(semantics: Semantics, id: ReferenceId) -> Meanings {
+    if semantics.meanings.len() == 0 { Meanings.VALUE } else { semantics.meanings[id.index()] }
+}
+
+/// The result of `Semantics.meanings_of` for each reference. Empty for JavaScript, where all are `VALUE`.
+pub fn Semantics.all_meanings(semantics: Semantics) -> [Meanings] {
+    semantics.meanings.view_of()
+}
+
+pub fn Semantics.scope(semantics: Semantics, id: ScopeId) -> view Scope {
+    semantics.scopes[id.index()]
+}
+
+pub fn Semantics.symbol(semantics: Semantics, id: SymbolId) -> view Symbol {
+    semantics.symbols[id.index()]
+}
+
+pub fn Semantics.reference(semantics: Semantics, id: ReferenceId) -> view Reference {
+    semantics.references[id.index()]
+}
+
+/// The symbols declared in a scope. Parameters come first, and each `var` comes after the `let`, `const`, class and
+/// import symbols, so this is not source order.
+pub fn Semantics.symbols_of(semantics: Semantics, id: ScopeId) -> [Symbol] {
+    let scope = semantics.scope(id)
+    let from = scope.first_symbol.to_u64()
+    semantics.symbols[from..from + scope.symbol_count.to_u64()]
+}
+
+/// The symbol with this name in `scope`. Parent scopes are not searched. Takes linear time in the symbols of the scope.
+pub fn Semantics.symbol_named(semantics: Semantics, tree: Tree, scope: ScopeId, name: [u8]) -> Option<SymbolId> {
+    let first = semantics.scope(scope).first_symbol.to_u64()
+    for i in first..first + semantics.scope(scope).symbol_count.to_u64() {
+        let id: SymbolId = std.arena.Ordinal.of(i)
+        if semantics.name_of(tree, id) == name { return .Some(id) }
+    }
+    .None
+}
+
+priv fn is_reference_node(tree: Tree, id: NodeId) -> bool {
+    tree.node(id).data is .Reference { .. } | .TypeName { .. }
+}
+
+// What an enum declares is the key of a member.
+priv fn is_declaration_node(tree: Tree, id: NodeId) -> bool {
+    tree.node(id).data is .Binding { .. } | .Name { .. } | .String { .. } | .ComputedKey { .. }
+}
+
+/// The scope that a node opens, or `.None`. For a function that is the direct branch of an `if`, this is the `Function`
+/// scope and not the `Block` around it. `.None` for `A` in `namespace A.B { }`, which has a symbol instead.
+pub fn Semantics.scope_of(semantics: Semantics, tree: Tree, id: NodeId) -> Option<ScopeId> {
+    let link = semantics.links[id.index()]
+    let is_name = is_reference_node(tree, id) || is_declaration_node(tree, id)
+    if link == NO_LINK || is_name { .None } else { .Some(std.arena.Ordinal.of(link.to_u64())) }
+}
+
+/// The symbol that a node declares, for a `Binding` or the name of an enum member or nested namespace. For the name of
+/// a class declaration, this is the symbol in the enclosing scope.
+pub fn Semantics.symbol_of(semantics: Semantics, tree: Tree, id: NodeId) -> Option<SymbolId> {
+    let link = semantics.links[id.index()]
+    if link == NO_LINK || !is_declaration_node(tree, id) { .None } else { .Some(std.arena.Ordinal.of(link.to_u64())) }
+}
+
+/// The reference of a `Reference` or `TypeName` node.
+pub fn Semantics.reference_of(semantics: Semantics, tree: Tree, id: NodeId) -> Option<ReferenceId> {
+    let link = semantics.links[id.index()]
+    if link == NO_LINK || !is_reference_node(tree, id) { .None } else { .Some(std.arena.Ordinal.of(link.to_u64())) }
+}
+
+/// The references to a symbol, in source order. To avoid the allocation, follow `Symbol.first_reference` and
+/// `Reference.next`.
+pub fn Semantics.references_of(semantics: Semantics, id: SymbolId) -> Vec<ReferenceId> {
+    let found: Vec<ReferenceId> = []
+    let next = semantics.symbol(id).first_reference
+    while next is .Some(reference) {
+        found.push(reference)
+        next = semantics.reference(reference).next
+    }
+    found
+}
+
+/// The name of a symbol, with escapes decoded.
+pub fn Semantics.name_of(semantics: Semantics, tree: Tree, id: SymbolId) -> [u8] from { semantics, tree } {
+    text_of_name(semantics.names, tree.source, semantics.symbols[id.index()].name)
+}

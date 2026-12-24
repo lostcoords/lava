@@ -1,0 +1,83 @@
+namespace lava.typescript
+
+// How many files with an error that only the checker of TypeScript finds may be accepted. Most are not about syntax.
+priv const KNOWN_ACCEPTED: u64 = 986
+
+@derive(Copy)
+priv struct Tally {
+    same: u64 = 0,
+    refused_by_both: u64 = 0,
+    refused: u64 = 0,
+    accepted: u64 = 0,
+    grammar_refused: u64 = 0,
+    grammar_accepted: u64 = 0,
+}
+
+// `errors` are those of TypeScript: code, start and end. The two may see the edge of the same thing.
+priv fn has_error_at(errors: str, at: u64) -> bool fails { std.Malformed, std.Overflow } {
+    if errors == "-" { return false }
+    for error in errors.split(",") {
+        let parts = error.split(":")
+        if std.num.parse_u64(parts[1])? <= at + 2 && at <= std.num.parse_u64(parts[2])? + 1 { return true }
+    }
+    false
+}
+
+priv fn judge(
+    line: str,
+    mut tally: Tally,
+    mut wrong: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let parts = line.split(" ")
+    let source = std.sys.Fs.read(parts[0])?
+    let options = lava.trees.options_of(parts[0], parts[2], parts[3])
+    let error = (try lava.parse(source, options)).err()
+    let place = "${parts[0]} ${parts[6]}"
+    match parts[4] {
+        "tree" => if error is .Some(found) {
+            if has_error_at(parts[5], found.at.to_u64())? {
+                tally.refused_by_both += 1
+            } else {
+                tally.refused += 1
+                wrong.push("REFUSES $place: ${found.message(source)} at ${found.at}")
+            }
+        } else {
+            let expected = std.sys.Fs.read_text(parts[1])?.lines()
+            if lava.trees.first_difference(source, options, expected) is .Some(difference) {
+                tally.refused += 1
+                wrong.push("DIFFERS $place: $difference")
+            } else {
+                tally.same += 1
+            }
+        },
+        "reject" => if error is .None {
+            tally.accepted += 1
+            wrong.push("ACCEPTS $place: ${parts[5]}")
+        } else {
+            tally.refused_by_both += 1
+        },
+        _ => if error is .None {
+            tally.grammar_accepted += 1
+            wrong.push("checker $place: ${parts[5]}")
+        } else {
+            tally.grammar_refused += 1
+        },
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let tally = Tally {}
+    let wrong: Vec<str> = []
+    for line in std.sys.Fs.read_text("target/typescript-cases/list.txt")?.lines() {
+        judge(line, mut tally, mut wrong)?
+    }
+    std.sys.write_text("target/typescript-cases/wrong.txt", std.text.join(wrong, "\n"))?
+    let Tally { same, refused_by_both, refused, accepted, grammar_refused, grammar_accepted } = tally
+    std.sys.Stdio.write_out("same trees: $same, refused by both: $refused_by_both\n")?
+    std.sys.Stdio.write_out("refused or other trees: $refused, accepted: $accepted\n")?
+    std.sys.Stdio.write_out("errors of the checker: $grammar_refused refused, $grammar_accepted accepted\n")?
+    if refused + accepted > 0 || grammar_accepted > KNOWN_ACCEPTED { 1 } else { 0 }
+}

@@ -1,0 +1,64 @@
+namespace lava.capi_patterns
+
+priv fn limit(value: Option<std.NonMaxU32>) -> str {
+    if value is .Some(at) { "${at.to_u64()}" } else { "4294967295" }
+}
+
+priv fn shown_piece(data: lava.Piece.Data) -> str {
+    match data {
+        .Disjunction { alternatives } => "Disjunction $alternatives",
+        .Alternative { terms } => "Alternative $terms",
+        .Quantifier { atom, min, max, is_lazy } => "Quantifier $atom $min ${limit(max)} $is_lazy",
+        .Start => "Start",
+        .End => "End",
+        .WordBoundary => "WordBoundary",
+        .NotWordBoundary => "NotWordBoundary",
+        .Look { body, kind } => "Look $body ${kind.index()}",
+        .Character { value } => "Character $value",
+        .Dot => "Dot",
+        .ClassEscape { kind } => "ClassEscape ${kind.index()}",
+        .Property { name, value, is_negative, has_strings } =>
+            "Property $name ${limit(value)} $is_negative $has_strings",
+        .Class { items, operation, is_negative, has_strings } =>
+            "Class $items ${operation.index()} $is_negative $has_strings",
+        .Range { first, last } => "Range $first $last",
+        .Strings { strings } => "Strings $strings",
+        .String { characters } => "String $characters",
+        .Group { body, index, name } => "Group $body $index ${limit(name)}",
+        .PlainGroup { body, added, removed } => "PlainGroup $body ${flags(added)} ${flags(removed)}",
+        .Reference { index } => "Reference $index",
+        .NamedReference { name } => "NamedReference $name",
+    }
+}
+
+priv fn flags(set: lava.Modifiers) -> str {
+    "${set.ignore_case} ${set.multiline} ${set.dot_all}"
+}
+
+// The pieces of each pattern of `tests/patterns/trees.txt`: a flag, a pattern and its tree, with tabs between them.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, lava.Error } {
+    let lines: Vec<str> = []
+    for line in std.sys.Fs.read_text("tests/patterns/trees.txt")?.lines() {
+        let parts = line.split("\t")
+        let source = std.bytes.of_str(parts[1])
+        let mode: lava.Pattern.Mode = match parts[0] {
+            "u" => .Unicode,
+            "v" => .Sets,
+            _ => .Plain,
+        }
+        let pattern = lava.Pattern.parse(source, mode)?
+        lines.push("pattern ${pattern.group_count}")
+        for piece in pattern.pieces() {
+            lines.push("piece ${piece.start} ${piece.end} ${shown_piece(piece.data)}")
+            let name = match piece.data {
+                .Group { name: .Some(at), .. } => lava.Pattern.group_name(source, at.to_u64().to_u32())?,
+                .NamedReference { name } => lava.Pattern.group_name(source, name)?,
+                _ => continue,
+            }
+            lines.push("group_name $name")
+        }
+        lines.push("lists ${std.text.join(["$one" for one in pattern.lists()], " ")}")
+    }
+    std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")?
+    0
+}

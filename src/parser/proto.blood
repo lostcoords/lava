@@ -1,0 +1,53 @@
+namespace lava
+
+// https://tc39.es/ecma262/#sec-__proto__-property-names-in-object-initializers
+// An object that sets `__proto__` twice is right when it turns out to be a pattern, so it is judged at the end.
+priv struct Protos {
+    // How many properties set it, in all objects so far.
+    count: u32 = 0,
+    twice: Vec<TwiceSet> = [],
+}
+
+@derive(Copy)
+priv struct TwiceSet {
+    object: NodeId,
+    // Where the second one is.
+    at: u32,
+}
+
+@inline
+priv fn is_proto(source: [u8], key: Token) -> bool fails { Error } {
+    let may_be = key.needs_decoding || key.kind == .StringLiteral || source[key.start.to_u64()] == '_'
+    may_be && is_key(source, key, b"__proto__")?
+}
+
+// Only called when the object, or those in it, set more than one.
+@cold
+priv fn note_protos(mut parser: Parser, object: NodeId, properties: ListId) fails { Error } {
+    let has_one = false
+    for id in parser.tree.list(properties) {
+        let property = parser.tree.node(id)
+        let .Property { key, is_computed: false, is_shorthand: false, .. } = property.data else { continue }
+        if !is_proto(parser.source, key_token(parser.tree.node(key)))? { continue }
+        if has_one {
+            parser.protos.twice.push(TwiceSet { object, at: property.start })
+            return
+        }
+        has_one = true
+    }
+}
+
+priv fn key_token(key: Node) -> Token {
+    let (kind, needs_decoding): (Token.Kind, bool) = match key.data {
+        .String { has_escape } => (.StringLiteral, has_escape),
+        .Name { has_escape } => (.Identifier, has_escape),
+        _ => (.NumberLiteral, false),
+    }
+    Token { start: key.start, end: key.end, kind, needs_decoding }
+}
+
+priv fn check_protos(parser: Parser) fails { Error } {
+    for set in parser.protos.twice {
+        if parser.tree.node(set.object).data is .Object { .. } { fail Error { at: set.at, kind: .DuplicateProto } }
+    }
+}

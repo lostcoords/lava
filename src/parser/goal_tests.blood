@@ -1,0 +1,151 @@
+namespace lava
+
+// Every source that `options` refuse where they should not, or the other way.
+priv fn wrong_with(
+    options: Options,
+    right: [str],
+    refused: [(str, u32, Error.Kind)],
+    private_names: Option<[str]> = .None,
+) -> str {
+    "${refused_with(right, options, private_names)}${wrong_errors_with(refused, options, private_names)}"
+}
+
+test "a function body returns and has new.target" {
+    let right: Vec<str> = [
+        "return", "return a", "if (a) return; b", "new.target", "() => new.target", "await", "yield", "using a = b",
+        "#!/bin/node\nreturn 1", "'use strict'; return", "let exports; return arguments", "",
+    ]
+    let refused: Vec<(str, u32, Error.Kind)> = [
+        ("await a", 6, .AwaitOutsideAsync),
+        ("super.a", 0, .SuperOutOfPlace),
+        ("super()", 0, .SuperOutOfPlace),
+        ("import.meta", 7, .ImportMetaOutsideModule),
+        ("import a from 'b'", 7, .ModuleOnly),
+        ("break", 0, .OutsideLoop),
+        ("'use strict'; with (a) b", 14, .StrictMode),
+        ("a }", 2, .UnexpectedToken),
+        ("return }", 7, .UnexpectedToken),
+        ("a.#b", 2, .UndeclaredPrivateName),
+    ]
+    assert wrong_with(Options { goal: .FunctionBody }, right, refused) == ""
+}
+
+test "eval has what the code around it has" {
+    let names: Vec<str> = ["a", "b"]
+    let place = EvalPlace { is_strict: true, has_new_target: true, has_super_property: true, refuses_arguments: true }
+    let right: Vec<str> = [
+        "new.target", "super.a", "() => super.a", "a.#a", "#b in a", "class A { #c; d() { a.#a; a.#c } }",
+        "function f() { arguments }", "await", "#!a\nb",
+    ]
+    let refused: Vec<(str, u32, Error.Kind)> = [
+        ("with (a) b", 0, .StrictMode),
+        ("a = 010", 4, .StrictMode),
+        ("arguments", 0, .ArgumentsInClass),
+        ("() => arguments", 6, .ArgumentsInClass),
+        ("super()", 0, .SuperOutOfPlace),
+        ("return", 0, .ReturnOutsideFunction),
+        ("a.#c", 2, .UndeclaredPrivateName),
+        ("class A { #c }; a.#c", 18, .UndeclaredPrivateName),
+        ("function f() { super.a }", 15, .SuperOutOfPlace),
+        ("function f() { a.#c }", 17, .UndeclaredPrivateName),
+        ("class A { b() { a.#c } }", 18, .UndeclaredPrivateName),
+        ("using a = b", 0, .UsingOutOfPlace),
+    ]
+    assert wrong_with(Options { place }, right, refused, .Some(names)) == ""
+    assert wrong_with(Options {}, ["b.#a"], [("b.#b", 2, .UndeclaredPrivateName)], .Some(["a"])) == ""
+    assert wrong_with(Options { place: EvalPlace { has_super_call: true } }, ["super()", "() => super()"], [
+        ("super.a", 0, .SuperOutOfPlace),
+    ]) == ""
+}
+
+test "an expression is read as in the code that it came from" {
+    let right: Vec<str> = [
+        "a", "a, b", "a.b(c)", "super.a()", "super(a)", "new.target", "import.meta.a", "a.#b", "#a in b", "this.#a()",
+        "{ a: 1 }", "function () { }", "class { }", "async a => { }", "(a)", " a /* b */ ", "[a] = b", "await", "yield",
+        "class { #a; b() { this.#a; this.#c } }",
+    ]
+    let refused: Vec<(str, u32, Error.Kind)> = [
+        ("", 0, .UnexpectedToken),
+        ("a b", 2, .UnexpectedToken),
+        ("a;", 1, .UnexpectedToken),
+        ("a\nb", 2, .UnexpectedToken),
+        ("var a", 0, .UnexpectedToken),
+        ("a)", 1, .UnexpectedToken),
+        ("await a", 6, .AwaitOutsideAsync),
+        ("({ a = 1 })", 3, .OpenDefault),
+        ("{ a = 1 }", 2, .OpenDefault),
+    ]
+    assert wrong_with(Options { goal: .Expression }, right, refused) == ""
+    let async_generator = EvalPlace { has_await: true, has_yield: true, is_strict: true }
+    assert wrong_with(Options { goal: .Expression, place: async_generator }, ["await a", "yield a", "yield* a, b"], [
+        ("await", 5, .UnexpectedToken),
+        ("yield + (010)", 9, .StrictMode),
+    ]) == ""
+}
+
+// As `new Function(parameters, body)` writes it.
+priv fn error_of_function(head: str, parameters: str, body: str) -> Option<Error> {
+    let start = "$head anonymous($parameters\n) "
+    error_with("$start{\n$body\n}", Options { goal: .Function { body_start: start.len().to_u32() } })
+}
+
+test "a function keeps its parameters and its body apart" {
+    let right: Vec<(str, str, str)> = [
+        ("function", "", ""),
+        ("function", "a, b", "return a + b"),
+        ("function", "a = 1, ...b", "new.target"),
+        ("function", "{ a }", "return a //"),
+        ("function", "a //", "-->"),
+        ("function", "a /* ) { */", "{ }"),
+        ("async function", "a", "await a"),
+        ("function*", "a", "yield a"),
+        ("async function*", "", "yield await a"),
+        ("function", "a", "'use strict'"),
+        ("function", "a = function () { }", ""),
+    ]
+    let refused: Vec<(str, str, str)> = [
+        ("function", "/*", "*/) {"),
+        ("function", "a = `", "`) {"),
+        ("function", "a) { }, function (", ""),
+        ("function", "a) { return b }\n//", ""),
+        ("function", "a = function (", ") { }"),
+        ("function", "", "} {"),
+        ("function", "", "}\nfunction b() {"),
+        ("function", "", "}, function () {"),
+        ("function", "", "}.a = {"),
+        ("function", "", "}\n(function () {"),
+        ("function", "a", "super.a"),
+        ("function", "", "#!a"),
+        ("function", "a = 1", "'use strict'"),
+        ("async function", "a = await b", ""),
+        ("function*", "a = yield", ""),
+        ("async", "", "return"),
+        ("", "", ""),
+    ]
+    let wrong: Vec<str> = []
+    for (head, parameters, body) in right {
+        let error = error_of_function(head, parameters, body)
+        if error is .Some(_) { wrong.push("$head($parameters) $body: $error") }
+    }
+    for (head, parameters, body) in refused {
+        if error_of_function(head, parameters, body) is .None {
+            wrong.push("$head($parameters) $body: accepted")
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "the root of a tree names its goal and holds what was read" {
+    let source = std.bytes.of_str("a, b")
+    let tree = parse(source, Options { goal: .Expression })?
+    let nodes = tree.nodes()
+    let children: Vec<NodeId> = []
+    tree.children_into(std.arena.Ordinal.of(nodes.len() - 1), mut children)
+    assert nodes[nodes.len() - 1].data is .Program { goal: .Expression, .. }
+    assert children.len() == 1
+    assert tree.node(children[0]).data is .Sequence { .. }
+}
+
+test "a declaration file has no await" {
+    assert error_with("await a", Options { goal: .Module, dialect: .Declarations }) is .Some(_)
+}

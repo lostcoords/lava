@@ -1,0 +1,147 @@
+namespace lava
+
+/// A syntax error in a source text or a RegExp pattern. `Error.message` returns its message.
+@derive(Copy, Eq, Show)
+pub struct Error {
+    /// Byte offset in the source.
+    pub at: u32,
+    pub kind: Error.Kind,
+}
+
+/// The reasons why `parse`, `analyze` and `Pattern.parse` reject a source. More variants may be added.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// `arguments` in a class field or static block, as in `class A { a = arguments }`.
+    ArgumentsInClass,
+    /// An `await` where it is not an operator, as in `function f() { await a }`.
+    AwaitOutsideAsync,
+    /// A body on a function that is only declared, as in `declare function f() { }`.
+    BodyInAmbient,
+    /// With `Goal.Function`: the `{` at `body_start` does not open the body, because the parameters or the function end
+    /// before it.
+    BodyOutOfPlace,
+    /// A computed key in a type or enum that is not a literal or a name, as in `type A = { [a + b]: C }`.
+    ComputedTypeKey,
+    /// A `continue` to a label that is not on a loop, as in `a: { for (;;) { continue a } }`.
+    ContinueWithoutLoop,
+    /// A `declare` without a declaration after it, as in `declare type = 1`.
+    DeclarationNeeded,
+    /// A decorator on something that cannot have one, as in `class A { @a constructor() { } }`.
+    DecoratorOutOfPlace,
+    /// A `delete` of a private name, as in `class A { #a; b() { delete this.#a } }`.
+    DeletedPrivateName,
+    /// `"use strict"` in a function with a default, rest or pattern parameter, as in
+    /// `function f(a = 1) { "use strict" }`.
+    DirectiveNeedsPlainParameters,
+    /// Two exports with the same name, as in `let a; export { a, a }`. Reported by `analyze`.
+    DuplicateExport,
+    /// A label inside a statement with the same label, as in `a: { a: b }`.
+    DuplicateLabel,
+    /// A name that is declared twice where that is not allowed, as in `let a; let a`. Reported by `analyze`.
+    DuplicateName,
+    /// A private name that is declared twice in a class, as in `class A { #a; #a }`.
+    DuplicatePrivateName,
+    /// Two `__proto__: value` properties in an object, as in `({ __proto__: a, __proto__: b })`.
+    DuplicateProto,
+    /// The grammar requires `token` here, and the source has another token, as in `(a`.
+    Expected { token: Token.Kind },
+    /// A string or reserved word that is exported without `from`, as in `export { if }`.
+    ExportWithoutVariable,
+    /// A string as an import or export name with a lone surrogate, as in `export { a as "\uD800" }`.
+    IllFormedName,
+    /// An `import.meta` in a source that is not a module, as in `import.meta`.
+    ImportMetaOutsideModule,
+    /// A getter with parameters, or a setter without exactly one, as in `({ get a(b) { } })`.
+    InvalidAccessor,
+    /// A character that no token starts with, as in `a ☃`.
+    InvalidCharacter,
+    /// A `constructor` that is a field, getter, setter, generator or async method, or the second one of its class, as
+    /// in `class A { get constructor() { } }`.
+    InvalidConstructor,
+    /// A malformed escape in a string, template or name, as in `"\u{}"`.
+    InvalidEscape,
+    /// An `export` without a declaration or a list of names after it, as in `export a`.
+    InvalidExport,
+    /// An unknown or repeated RegExp flag, or both `u` and `v`, as in `/a/gg`.
+    InvalidFlag,
+    /// A malformed number, as in `1__0`.
+    InvalidNumber,
+    /// Something that cannot be assigned to, as in `1 = a`.
+    InvalidTarget,
+    /// `let` as a name in a `let` or `const` declaration, as in `let [let] = a`.
+    LetAsName,
+    /// A `!` or `?` after a name that cannot have one, as in `let a!`.
+    MarkOutOfPlace,
+    /// A `const` or pattern without a value, as in `const a`.
+    MissingValue,
+    /// `??` next to `||` or `&&` without parentheses, as in `a ?? b || c`.
+    MixedCoalesce,
+    /// A TypeScript modifier that is repeated, in the wrong order or not allowed here, as in
+    /// `class A { public private a }`.
+    ModifierOutOfPlace,
+    /// An `import` or `export` declaration outside the top level of a module, as in `{ export let a }`.
+    ModuleOnly,
+    /// A declaration where only a statement is allowed, as in `if (a) class B { }`.
+    NestedDeclaration,
+    /// A `new` on a dynamic import, as in `new import(a)`.
+    NewImport,
+    /// A `new.target` outside a function, as in `new.target`.
+    NewTargetOutOfPlace,
+    /// An `a = 1` in an object literal that does not become a pattern, as in `({ a = 1 })`.
+    OpenDefault,
+    /// An optional parameter with a default value, as in `function f(a? = 1) { }`.
+    OptionalWithValue,
+    /// A `break` or `continue` that is not in a loop, or for `break` a `switch`, as in `break`.
+    OutsideLoop,
+    /// A syntax error in a RegExp pattern, as in `/(/`.
+    Pattern { fault: Pattern.Fault },
+    /// A required parameter or tuple element after an optional one, as in `type A = [B?, C]`.
+    RequiredAfterOptional,
+    /// A reserved word as a name, as in `var enum`.
+    ReservedName,
+    /// A rest parameter or tuple element with a `?`, as in `function f(...a?) { }`.
+    RestWithMark,
+    /// A `return` that is not in a function, as in `return a`.
+    ReturnOutsideFunction,
+    /// A static class member with the name `prototype`, as in `class A { static prototype() { } }`.
+    StaticPrototype,
+    /// Syntax that strict mode forbids, as in `"use strict"; with (a) b`.
+    StrictMode,
+    /// A `super` outside a method or constructor that allows it, as in `super.a`.
+    SuperOutOfPlace,
+    /// A `yield` or `await` expression in parameters, as in `function* f(a = yield) { }`.
+    SuspensionInParameters,
+    /// Code that is nested deeper than the parser allows, about 2,000 levels.
+    TooDeep,
+    /// An `import type` of a namespace member, as in `import type a = b.c`.
+    TypeOnlyAlias,
+    /// A unary operator before the left operand of `**` without parentheses, as in `-a ** b`.
+    UnaryBeforePower,
+    /// A JSX element without a closing tag, as in `<a>b`.
+    UnclosedElement,
+    /// An export of a name that the module does not declare, as in `export { a }`. Reported by `analyze`.
+    UndeclaredExport,
+    /// A `break` or `continue` with a label that no statement around it has, as in `a: { break b }`.
+    UndeclaredLabel,
+    /// A private name that no class around it declares, as in `class A { b() { this.#a } }`.
+    UndeclaredPrivateName,
+    /// A token that the grammar does not allow here, as in `a b`.
+    UnexpectedToken,
+    /// A block comment without `*/`, as in `/* a`.
+    UnterminatedComment,
+    /// A RegExp literal without its closing `/`, as in `a = /b`.
+    UnterminatedRegExp,
+    /// A string without its closing quote, as in `"a`.
+    UnterminatedString,
+    /// A template without its closing backtick, as in `` `a ``.
+    UnterminatedTemplate,
+    /// A `using` declaration at the top level of a script or directly in a `case`, as in `using a = b`.
+    UsingOutOfPlace,
+    /// A JSX closing tag that does not match the open element, as in `<a></b>`.
+    WrongClosingTag,
+}
+
+@cold
+priv fn error_at(kind: Error.Kind, at: u64) -> Error {
+    Error { at: at.to_u32(), kind }
+}

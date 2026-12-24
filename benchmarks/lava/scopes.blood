@@ -1,0 +1,13 @@
+namespace lava.race.scopes
+
+// Its own program, as that of the parser.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, lava.Error } {
+    let path = std.os.args()[0]
+    // Types have no scopes.
+    if path.ends_with(".ts") || path.ends_with(".tsx") { return 0 }
+    let source = std.sys.Fs.read(path)?
+    let tree = lava.parse(source, lava.race.options_of(path))?
+    let line = lava.race.time("scopes", { => lava.analyze(tree)? }, { found => found.references().len() })?
+    std.sys.Stdio.write_out(line)?
+    0
+}

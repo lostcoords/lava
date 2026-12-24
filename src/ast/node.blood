@@ -1,0 +1,324 @@
+namespace lava
+
+/// An AST node. Its source range goes from byte `start` up to, but not including, byte `end`.
+@repr(C)
+@derive(Copy)
+pub struct Node {
+    pub start: u32,
+    pub end: u32,
+    pub data: Node.Data,
+}
+
+priv fn check_node_size() -> bool {
+    assert std.mem.size_of<Node>() == 24
+    // An absent child takes no room.
+    assert std.mem.size_of<Option<NodeId>>() == 4
+    true
+}
+
+priv const HAS_NODE_SIZE: bool = check_node_size()
+
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum FunctionKind { Normal, Async, Generator, AsyncGenerator }
+
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum MethodKind { Constructor, Method, Get, Set }
+
+/// How a `Reference` uses its variable: `a` reads, `a = 1` writes, and `a += 1`, `a ||= 1` and `a++` do both.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Access { Read, Write, ReadWrite }
+
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum VariableKind { Var, Let, Const, Using, AwaitUsing }
+
+/// The phase of an import: `import a`, `import source a` or `import defer * as a`.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum ImportPhase { Evaluation, Source, Defer }
+
+/// The TypeScript accessibility modifier of a class member or parameter.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Accessibility { None, Public, Protected, Private }
+
+/// TypeScript modifiers of a declaration, class member, parameter or type parameter.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TypeModifiers {
+    pub accessibility: Accessibility = .None,
+    pub is_readonly: bool = false,
+    pub is_override: bool = false,
+    pub is_abstract: bool = false,
+    pub is_declare: bool = false,
+    /// `is_in`, `is_out` and `is_const` only occur on type parameters.
+    pub is_in: bool = false,
+    pub is_out: bool = false,
+    pub is_const: bool = false,
+}
+
+/// The `?` (`Optional`) or `!` (`Definite`) after a name in TypeScript.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Mark { None, Optional, Definite }
+
+/// The `readonly` or `?` modifier of a mapped type: absent (`None`), without a sign (`Plain`), or with `+` or `-`, as
+/// in `-readonly`.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum MappedMark { None, Plain, Plus, Minus }
+
+/// The keyword of a `Namespace` node: `namespace`, `module` or `global`.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum NamespaceKind { Namespace, Module, Global }
+
+/// What a source is parsed as: the goal symbol of ECMA-262, or a part of a program.
+@repr(C, u8)
+@derive(Copy, Eq, Show)
+pub enum Goal {
+    /// A script, or the code of a direct or indirect `eval`.
+    Script,
+    Module,
+    /// A function body with simple parameters, such as a CommonJS file in Node. `return` and `new.target` are allowed.
+    FunctionBody,
+    /// A single function expression, as `new Function` builds it from its arguments. `body_start` is the byte offset of
+    /// the `{` that must open the body. The check rejects parameter text that closes the parameter list early.
+    Function { body_start: u32 },
+    /// A single expression, taken from code that has already been parsed. Undeclared private names are not reported.
+    Expression,
+}
+
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Dialect {
+    JavaScript,
+    TypeScript,
+    /// A TypeScript declaration file (`.d.ts`).
+    Declarations,
+}
+
+/// The syntax that a node stands for, with its fields. `has_escape` is true if the value differs from the source text
+/// because of escapes or, in a template, because of a CR. `Tree.text` returns the value.
+@repr(C, u8)
+@derive(Copy, Show, std.Name, std.EnumTag, Children)
+pub enum Node.Data {
+    Program { body: ListId, goal: Goal },
+
+    Reference { has_escape: bool, is_eval_or_arguments: bool, access: Access },
+    Binding { has_escape: bool },
+    Name { has_escape: bool },
+    PrivateName { has_escape: bool },
+    Label { has_escape: bool },
+
+    This,
+    Super,
+    Null,
+    True,
+    False,
+    Number { value: NumberValue },
+    BigInt,
+    String { has_escape: bool },
+    RegExp { flags_start: u32 },
+    /// `TemplateElement` nodes and expressions, alternating. The first and the last are always a `TemplateElement`.
+    Template { parts: ListId },
+    TemplateElement { has_escape: bool, has_bad_escape: bool },
+    TaggedTemplate { tag: NodeId, template: NodeId },
+
+    Array { elements: ListId },
+    Hole,
+    Spread { argument: NodeId },
+    Object { properties: ListId },
+    Property { key: NodeId, value: NodeId, is_computed: bool, is_shorthand: bool },
+    ObjectMethod { key: NodeId, function: NodeId, kind: MethodKind, is_computed: bool },
+
+    Parenthesized { expression: NodeId },
+    Sequence { expressions: ListId },
+    Unary { argument: NodeId, operator: Token.Kind },
+    Update { argument: NodeId, operator: Token.Kind, is_prefix: bool },
+    Binary { left: NodeId, right: NodeId, operator: Token.Kind },
+    Logical { left: NodeId, right: NodeId, operator: Token.Kind },
+    Assignment { target: NodeId, value: NodeId, operator: Token.Kind },
+    Conditional { condition: NodeId, consequent: NodeId, alternate: NodeId },
+    Member { object: NodeId, property: NodeId, is_optional: bool },
+    Index { object: NodeId, index: NodeId, is_optional: bool },
+    Call { callee: NodeId, arguments: ListId, is_optional: bool },
+    New { callee: NodeId, arguments: ListId },
+    Chain { expression: NodeId },
+    Await { argument: NodeId },
+    Yield { argument: Option<NodeId>, is_delegate: bool },
+    ImportCall { source: NodeId, options: Option<NodeId>, phase: ImportPhase },
+    ImportMeta,
+    NewTarget,
+
+    FunctionDeclaration { name: Option<NodeId>, signature: NodeId, body: NodeId },
+    FunctionExpression { name: Option<NodeId>, signature: NodeId, body: NodeId },
+    Arrow { signature: NodeId, body: NodeId },
+    Signature { parameters: ListId, returns: Option<NodeId>, kind: FunctionKind },
+    FunctionBody { body: ListId, is_strict: bool },
+
+    ClassDeclaration { name: Option<NodeId>, parent: Option<NodeId>, members: ListId },
+    ClassExpression { name: Option<NodeId>, parent: Option<NodeId>, members: ListId },
+    Method { key: NodeId, function: NodeId, kind: MethodKind, is_computed: bool, is_static: bool },
+    Field { key: NodeId, value: Option<NodeId>, is_computed: bool, is_static: bool, is_accessor: bool },
+    StaticBlock { body: ListId },
+    /// A class, class member or parameter with decorators. In `@a export class B { }` the `Decorated` node is the child
+    /// of the `ExportDeclaration`.
+    Decorated { decorators: ListId, item: NodeId },
+    Decorator { expression: NodeId },
+
+    ArrayPattern { elements: ListId },
+    ObjectPattern { properties: ListId },
+    PatternProperty { key: NodeId, value: NodeId, is_computed: bool, is_shorthand: bool },
+    Default { target: NodeId, value: NodeId },
+    Rest { target: NodeId },
+
+    Directive { expression: NodeId },
+    ExpressionStatement { expression: NodeId },
+    /// A lexical declaration is any but a `var`. A `Block`, `For` or `Switch` that has one opens a scope.
+    Block { body: ListId, has_lexical_declaration: bool },
+    Empty,
+    Debugger,
+    Variables { declarators: ListId, kind: VariableKind },
+    Declarator { target: NodeId, value: Option<NodeId> },
+    If { condition: NodeId, consequent: NodeId, alternate: Option<NodeId> },
+    For { clauses: NodeId, body: NodeId, has_lexical_declaration: bool },
+    ForClauses { init: Option<NodeId>, condition: Option<NodeId>, update: Option<NodeId> },
+    ForIn { target: NodeId, object: NodeId, body: NodeId },
+    ForOf { target: NodeId, iterable: NodeId, body: NodeId },
+    ForAwait { target: NodeId, iterable: NodeId, body: NodeId },
+    While { condition: NodeId, body: NodeId },
+    DoWhile { body: NodeId, condition: NodeId },
+    Return { argument: Option<NodeId> },
+    Throw { argument: NodeId },
+    Break { label: Option<NodeId> },
+    Continue { label: Option<NodeId> },
+    /// `is_used` is true if a `break` or `continue` refers to the label.
+    Labeled { label: NodeId, body: NodeId, is_used: bool },
+    With { object: NodeId, body: NodeId },
+    Switch { value: NodeId, cases: ListId, has_lexical_declaration: bool },
+    Case { condition: Option<NodeId>, body: ListId },
+    Try { block: NodeId, handler: Option<NodeId>, finalizer: Option<NodeId> },
+    Catch { parameter: Option<NodeId>, body: NodeId },
+
+    Import { specifiers: ListId, source: NodeId, phase: ImportPhase, is_type: bool },
+    ModuleSource { value: NodeId, attributes: ListId },
+    ImportAttribute { key: NodeId, value: NodeId },
+    ImportDefault { local: NodeId },
+    ImportNamespace { local: NodeId },
+    ImportSpecifier { imported: NodeId, local: NodeId, is_type: bool },
+    ExportDeclaration { declaration: NodeId },
+    ExportDefault { value: NodeId },
+    ExportNames { specifiers: ListId, source: Option<NodeId>, is_type: bool },
+    ExportAll { name: Option<NodeId>, source: NodeId, is_type: bool },
+    ExportSpecifier { local: NodeId, exported: NodeId, is_type: bool },
+
+    // https://react.github.io/jsx/
+
+    /// `closing` is the name in the closing tag, or `.None` for a self-closing element such as `<a/>`.
+    JsxElement { opening: NodeId, children: ListId, closing: Option<NodeId> },
+    /// `name` is an `Instantiation` if the tag has type arguments, as in `<a<T>>`.
+    JsxOpening { name: NodeId, attributes: ListId, is_self_closing: bool },
+    JsxFragment { children: ListId },
+    /// The name of an attribute, of an intrinsic element such as `<div>`, or one half of a `JsxNamespacedName`. The
+    /// name in `<A>` is a `Reference`, and the name in `<a.b>` is a `Member`.
+    JsxName,
+    JsxNamespacedName { prefix: NodeId, name: NodeId },
+    JsxAttribute { name: NodeId, value: Option<NodeId> },
+    /// Text between tags. A backslash is an ordinary character. `has_entity` is true if the text contains a `&`, so it
+    /// may hold an entity such as `&lt;`.
+    JsxText { has_entity: bool },
+    /// An attribute string, with its quotes. Backslashes and `has_entity` work as in `JsxText`.
+    JsxString { has_entity: bool },
+    /// `{a}`. `expression` is `.None` for an empty `{}`, which may contain comments.
+    JsxExpression { expression: Option<NodeId> },
+    /// `{...a}`, as an attribute or as a child.
+    JsxSpread { argument: NodeId },
+
+    // From here only in TypeScript.
+
+    /// `a: T`, `a?: T` or `a!: T`. In a `Typed`, `As`, `Satisfies` or `NonNull`, the source text after the inner node
+    /// has no effect at run time.
+    Typed { target: NodeId, annotation: Option<NodeId>, mark: Mark },
+    As { expression: NodeId, type: NodeId },
+    Satisfies { expression: NodeId, type: NodeId },
+    NonNull { expression: NodeId },
+    /// An expression with type arguments, as in `a<T>`, `a<T>()`, ``a<T>`b` `` or `class A extends B<T>`. `types_start`
+    /// is the byte offset of the `<`. In `a?.<T>()` the range of the node includes the `?.`.
+    Instantiation { expression: NodeId, arguments: ListId, types_start: u32 },
+    TypeAssertion { type: NodeId, expression: NodeId },
+    /// A computed key with its brackets, `[a]`. Used for an enum member, and for a class member whose key has a `?`, a
+    /// `!` or a type annotation.
+    ComputedKey { expression: NodeId },
+    /// A return type. The range starts at the `:` or `=>` before it.
+    ReturnType { type: NodeId },
+    /// The range includes the `<` and `>`. In a `Signature`, this node is the first item of `parameters`.
+    TypeParameters { parameters: ListId },
+    TypeParameter { name: NodeId, constraint: Option<NodeId>, default: Option<NodeId> },
+    ThisParameter { annotation: Option<NodeId> },
+    Modified { item: NodeId, modifiers: TypeModifiers },
+    /// The `parent` of a class that has type parameters or an `implements` clause. The superclass is then `parent` of
+    /// this node.
+    ClassHead { parameters: Option<NodeId>, parent: Option<NodeId>, implements: Option<NodeId> },
+    Implements { types: ListId },
+    /// A function declaration without a body: an overload or an ambient function.
+    FunctionOverload { name: Option<NodeId>, signature: NodeId },
+
+    Interface { name: NodeId, head: Option<NodeId>, members: ListId },
+    InterfaceHead { parameters: Option<NodeId>, parents: ListId },
+    TypeAlias { name: NodeId, parameters: Option<NodeId>, type: NodeId },
+    Enum { name: NodeId, members: ListId, is_const: bool },
+    EnumMember { name: NodeId, value: Option<NodeId> },
+    Namespace { name: NodeId, body: Option<NodeId>, kind: NamespaceKind },
+    ModuleBlock { body: ListId },
+    ImportEquals { local: NodeId, target: NodeId, is_type: bool },
+    ExternalModule { source: NodeId },
+    ExportEquals { value: NodeId },
+    ExportNamespace { name: NodeId },
+
+    // Types. A literal, a template and `this` are the same nodes as in expressions.
+
+    KeywordType { keyword: Token.Kind },
+    TypeName { has_escape: bool },
+    QualifiedName { left: NodeId, right: NodeId },
+    TypeReference { name: NodeId, arguments: ListId },
+    ArrayType { element: NodeId },
+    IndexedType { object: NodeId, index: NodeId },
+    TupleType { elements: ListId },
+    TupleMember { name: NodeId, type: NodeId, is_optional: bool },
+    OptionalType { type: NodeId },
+    RestType { type: NodeId },
+    UnionType { types: ListId },
+    IntersectionType { types: ListId },
+    ParenthesizedType { type: NodeId },
+    ConditionalType { condition: NodeId, consequent: NodeId, alternate: NodeId },
+    TypeExtends { type: NodeId, parent: NodeId },
+    FunctionType { signature: NodeId, is_constructor: bool, is_abstract: bool },
+    TypeOperator { type: NodeId, operator: Token.Kind },
+    TypeQuery { name: NodeId, arguments: ListId },
+    InferType { parameter: NodeId },
+    ImportType { source: NodeId, attributes: ListId },
+    TypePredicate { parameter: NodeId, type: Option<NodeId>, is_asserts: bool },
+    MappedType { key: NodeId, type: Option<NodeId>, readonly: MappedMark, optional: MappedMark },
+    MappedKey { name: NodeId, constraint: NodeId, renamed: Option<NodeId> },
+    TypeLiteral { members: ListId },
+    PropertySignature { key: NodeId, type: Option<NodeId>, is_computed: bool, is_optional: bool, is_readonly: bool },
+    /// A method in an interface or type literal, or a class method without a body.
+    MethodSignature {
+        key: NodeId,
+        signature: NodeId,
+        kind: MethodKind,
+        is_computed: bool,
+        is_optional: bool,
+        is_static: bool,
+    },
+    CallSignature { signature: NodeId, is_constructor: bool },
+    IndexSignature { parameter: NodeId, type: NodeId, is_readonly: bool, is_static: bool },
+
+    /// Only in trees from `parse_recovering`. Stands for a statement or member with a syntax error, or, with an empty
+    /// range, for a missing operand, name or type.
+    Skipped,
+}

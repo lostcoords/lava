@@ -1,0 +1,71 @@
+namespace lava
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum NameUse { Reference, Binding, Label }
+
+@inline
+priv fn name_data(word: Token, use: NameUse) -> Node.Data {
+    let has_escape = word.needs_decoding
+    match use {
+        .Reference => .Reference { has_escape, is_eval_or_arguments: is_eval_or_arguments(word.kind), access: .Read },
+        .Binding => .Binding { has_escape },
+        .Label => .Label { has_escape },
+    }
+}
+
+priv fn parse_name(mut parser: Parser, use: NameUse) -> NodeId fails { Error } {
+    let word = parser.token
+    check_name(mut parser, word, use)?
+    leaf(mut parser, name_data(word, use))?
+}
+
+// For a word that was read already.
+priv fn add_name(mut parser: Parser, word: Token, use: NameUse) -> NodeId fails { Error } {
+    check_name(mut parser, word, use)?
+    push_node(mut parser.tree, word.start, word.end, name_data(word, use))
+}
+
+@inline
+priv fn check_name(mut parser: Parser, word: Token, use: NameUse) fails { Error } {
+    if word.kind != .Identifier || word.needs_decoding { check_rare_name(mut parser, word, use)? }
+}
+
+// https://tc39.es/ecma262/#sec-identifiers-static-semantics-early-errors
+@inline(never)
+priv fn check_rare_name(mut parser: Parser, word: Token, use: NameUse) fails { Error } {
+    let kind = word.kind
+    if kind == .Identifier {
+        let plain = plain_word(parser.source, word.start.to_u64())?
+        kind = kind_of_word(plain.view_of())
+    }
+    let is_refused = kind == .Arguments && use == .Reference && parser.context.refuses_arguments
+    if is_refused { refuse(mut parser, word.start, .ArgumentsInClass)? }
+    if !can_name(parser, kind) { fail not_a_name(word.start, kind) }
+    if kind == .Let && use == .Binding && parser.context.refuses_let {
+        refuse(mut parser, word.start, .LetAsName)?
+    }
+    if kind == .Await { parser.last_await_name = .Some(word.start) }
+    let is_sloppy = is_strict_reserved(kind) || (use == .Binding && is_eval_or_arguments(kind))
+    if is_sloppy { need_sloppy(mut parser, word.start)? }
+}
+
+@inline(always)
+priv fn number_data(parser: Parser) -> Node.Data {
+    let (start, end) = (parser.token.start.to_u64(), parser.token.end.to_u64())
+    .Number { value: number_value(parser.source[start..end]) }
+}
+
+priv fn parse_number(mut parser: Parser) -> NodeId fails { Error } {
+    parse_literal(mut parser, number_data(parser))?
+}
+
+// Numbers and strings.
+priv fn parse_literal(mut parser: Parser, data: Node.Data) -> NodeId fails { Error } {
+    if parser.token.is_restricted { need_sloppy(mut parser, parser.token.start)? }
+    leaf(mut parser, data)?
+}
+
+priv fn parse_string(mut parser: Parser) -> NodeId fails { Error } {
+    parse_literal(mut parser, .String { has_escape: parser.token.needs_decoding })?
+}

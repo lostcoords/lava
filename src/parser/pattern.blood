@@ -1,0 +1,94 @@
+namespace lava
+
+// What the names of a pattern do: name something that exists, or make it.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum PatternUse { Assignment, Binding }
+
+// https://tc39.es/ecma262/#sec-destructuring-assignment
+priv fn to_target(mut parser: Parser, target: NodeId) fails { Error } {
+    if parser.tree.node(target).data is .Array { .. } | .Object { .. } {
+        to_pattern(mut parser, target, .Assignment)?
+    } else {
+        check_sloppy_target(mut parser, target, .Write)?
+    }
+}
+
+priv fn reference_to_binding(mut tree: Tree, id: NodeId) {
+    if tree.node(id).data is .Reference { has_escape, .. } { set_node_data(mut tree, id, .Binding { has_escape }) }
+}
+
+// Of a `Reference`. Strict code may not change `eval` and `arguments`.
+priv fn set_access(mut parser: Parser, id: NodeId, access: Access) fails { Error } {
+    let .Reference { has_escape, is_eval_or_arguments, .. } = parser.tree.node(id).data else { return }
+    if is_eval_or_arguments { need_sloppy(mut parser, start_of(parser.tree, id))? }
+    set_node_data(mut parser.tree, id, .Reference { has_escape, is_eval_or_arguments, access })
+}
+
+// Turns an expression into the pattern it was read for.
+priv fn to_pattern(mut parser: Parser, id: NodeId, to: PatternUse) fails { Error } {
+    let start = parser.tree.node(id).start
+    match data_of(parser.tree, id) {
+        .Array { elements } => {
+            items_to_patterns(mut parser, elements, to)?
+            set_node_data(mut parser.tree, id, .ArrayPattern { elements })
+        },
+        .Object { properties } => {
+            items_to_patterns(mut parser, properties, to)?
+            set_node_data(mut parser.tree, id, .ObjectPattern { properties })
+        },
+        .Property { key, value, is_computed, is_shorthand } => {
+            if is_shorthand && parser.tree.node(value).data is .Default { .. } { parser.open_defaults -= 1 }
+            to_pattern(mut parser, value, to)?
+            set_node_data(mut parser.tree, id, .PatternProperty { key, value, is_computed, is_shorthand })
+        },
+        .Assignment { target, value, operator: .Assign } => {
+            if to == .Binding { to_pattern(mut parser, target, to)? }
+            set_node_data(mut parser.tree, id, .Default { target, value })
+        },
+        .Default { target, .. } => to_pattern(mut parser, target, to)?,
+        .Spread { argument } => {
+            to_pattern(mut parser, argument, to)?
+            if parser.tree.node(argument).data is .Default { .. } { fail Error { at: start, kind: .InvalidTarget } }
+            check_is_last(parser, id)?
+            set_node_data(mut parser.tree, id, .Rest { target: argument })
+        },
+        .Reference { .. } => {
+            set_access(mut parser, id, .Write)?
+            if to == .Binding { reference_to_binding(mut parser.tree, id) }
+        },
+        // The target of an assignment that is a default now.
+        .ArrayPattern { elements } => items_to_patterns(mut parser, elements, to)?,
+        .ObjectPattern { properties } => items_to_patterns(mut parser, properties, to)?,
+        .PatternProperty { value, .. } => to_pattern(mut parser, value, to)?,
+        .Rest { target } => to_pattern(mut parser, target, to)?,
+        .Hole | .Binding { .. } => (),
+        _ => {
+            if to == .Binding { fail Error { at: start, kind: .InvalidTarget } }
+            check_target(mut parser, without_casts(parser.tree, id), .Write)?
+        },
+    }
+}
+
+priv fn items_to_patterns(mut parser: Parser, list: ListId, to: PatternUse) fails { Error } {
+    for i in 0..parser.tree.list(list).len() {
+        let item = parser.tree.list(list)[i]
+        to_pattern(mut parser, item, to)?
+    }
+}
+
+// Nothing follows a rest, not even a comma. An expression does not keep its commas, so the source is read again.
+priv fn check_is_last(parser: Parser, rest: NodeId) fails { Error } {
+    let node = parser.tree.node(rest)
+    if byte_after(parser, node.end)? == ',' { fail Error { at: node.start, kind: .InvalidTarget } }
+}
+
+@cold
+priv fn open_default(tree: Tree) -> Error {
+    for node in tree.nodes() {
+        if node.data is .Property { value, is_shorthand: true, .. } && tree.node(value).data is .Default { .. } {
+            return Error { at: node.start, kind: .OpenDefault }
+        }
+    }
+    Error { at: 0, kind: .OpenDefault }
+}

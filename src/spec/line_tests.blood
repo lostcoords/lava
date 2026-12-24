@@ -1,0 +1,22 @@
+namespace lava
+
+// https://tc39.es/ecma262/#prod-LineTerminatorSequence
+test "a line break has the length of its LineTerminatorSequence, and all else has none" {
+    let cases: Vec<(str, u64)> = [
+        ("\n\n", 1),
+        ("\r", 1),
+        ("\ra", 1),
+        ("\r\n", 2),
+        ("\u{2028}", 3),
+        ("\u{2029}", 3),
+        ("", 0),
+        ("a", 0),
+        ("\u{85}", 0),
+        ("\u{2027}", 0),
+        ("\u{202A}", 0),
+        ("\u{20A8}", 0),
+    ]
+    for (source, len) in cases { assert line_break_len(std.bytes.of_str(source), 0) == len }
+    let cut_off: [u8; 2] = [0xE2, 0x80]
+    assert line_break_len(cut_off, 0) == 0
+}

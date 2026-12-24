@@ -1,0 +1,28 @@
+namespace lava
+
+priv fn line_comment_end_by_spec(source: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < source.len() {
+        let c = std.text.decode_char(source, at)
+        if c.c == 0x0A || c.c == 0x0D || c.c == 0x2028 || c.c == 0x2029 { return at }
+        at += c.len
+    }
+    at
+}
+
+priv const COMMENT_PIECES: [str; 9] = ["a", " ", "\n", "\r", "\u{2028}", "\u{2029}", "\u{2027}", "é", "😀"]
+
+priv fn comment_sources(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(24) { s.push(COMMENT_PIECES[t.pick(9)]) }
+    s
+}
+
+test "a line ends at the first LineTerminator at or after where the scan starts" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let head = comment_sources(mut t)
+        let s = "$head${comment_sources(mut t)}"
+        let b = std.bytes.of_str(s)
+        line_comment_end(b.view_of(), head.len()) == line_comment_end_by_spec(s, head.len())
+    }
+}

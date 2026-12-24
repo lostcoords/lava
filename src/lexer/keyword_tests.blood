@@ -1,0 +1,27 @@
+namespace lava
+
+priv fn kind_by_name(word: str) -> Token.Kind {
+    let .Some(kind) = Token.Kind.from_name(word) else { return .Identifier }
+    if kind.index() >= Token.Kind.Abstract.index() { kind } else { .Identifier }
+}
+
+priv fn near_keywords(mut t: std.Tape) -> str {
+    let first = Token.Kind.Abstract.index()
+    let word = std.bytes.of_str(Token.Kind.of(first + t.pick(Token.Kind.count() - first)).name())
+    match t.pick(5) {
+        0 => {},
+        1 => word[t.pick(word.len())] = 'a' + t.pick(26).to_u8(),
+        2 => word.push('a' + t.pick(26).to_u8()),
+        3 => word.truncate(t.pick(word.len())),
+        _ => word[0] -= 32,
+    }
+    std.text.from_utf8_slice(word.view_of()) ?? ""
+}
+
+test "what follows a word does not change its kind" (seed: u64) {
+    verify.property(seed: seed, trials: 2000) { mut t =>
+        let word = near_keywords(mut t)
+        let bytes = std.bytes.of_str("$word;${near_keywords(mut t)};;;;;;;;;;;;")
+        word_kind(bytes.view_of(), word.len()) == kind_by_name(word)
+    }
+}

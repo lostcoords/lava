@@ -1,0 +1,68 @@
+namespace lava
+
+test "a class, template or meta expression that the grammar refuses gives its error and where it is" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("class { }", 6, .UnexpectedToken),
+        ("class A extends { }", 19, .UnexpectedToken),
+        ("class A extends -b { }", 16, .UnexpectedToken),
+        ("class A extends a + b { }", 18, .UnexpectedToken),
+        ("class A { a b }", 12, .UnexpectedToken),
+        ("class A { a: b }", 11, .UnexpectedToken),
+        ("class A { *a = 1 }", 13, .UnexpectedToken),
+        ("class A { get a = 1 }", 16, .UnexpectedToken),
+        ("class A { async\na() { } b c }", 26, .UnexpectedToken),
+        ("class A { constructor = 1 }", 10, .InvalidConstructor),
+        ("class A { get constructor() { } }", 14, .InvalidConstructor),
+        ("class A { *constructor() { } }", 11, .InvalidConstructor),
+        ("class A { constructor() { } constructor() { } }", 28, .InvalidConstructor),
+        ("class A { constructor() { } 'constructor'() { } }", 28, .InvalidConstructor),
+        ("class A { #constructor }", 10, .InvalidConstructor),
+        ("class A { static { return } }", 19, .ReturnOutsideFunction),
+        ("class A { a = 1", 15, .UnexpectedToken),
+        ("class A { , }", 10, .UnexpectedToken),
+        ("`$${a", 4, .UnexpectedToken),
+        ("`$${a b}`", 5, .UnexpectedToken),
+        ("`$${}`", 3, .UnexpectedToken),
+        ("`\\u`", 0, .InvalidEscape),
+        ("super", 5, .UnexpectedToken),
+        ("super + a", 6, .UnexpectedToken),
+        ("new.a", 0, .NewTargetOutOfPlace),
+        ("#a", 0, .UndeclaredPrivateName),
+        ("#a + b", 0, .UndeclaredPrivateName),
+        ("import()", 7, .UnexpectedToken),
+        ("import(a, b, c)", 13, .UnexpectedToken),
+        ("import.a", 7, .ImportMetaOutsideModule),
+        ("import.meta", 7, .ImportMetaOutsideModule),
+        ("new import(a)", 4, .NewImport),
+        ("import(...a)", 7, .UnexpectedToken),
+    ]
+    assert wrong_errors(cases) == ""
+}
+
+test "a member may write its name with escapes" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        (r"class A { static 'protot\u0079pe' }", 17, .StaticPrototype),
+        (r"class A { static protot\u0079pe() { } }", 17, .StaticPrototype),
+        (r"class A { '\x63onstructor' }", 10, .InvalidConstructor),
+        (r"class A { \u0063onstructor }", 10, .InvalidConstructor),
+        (r"class A { static 'c\onstructor' }", 17, .InvalidConstructor),
+        (r"class A { get \u0063onstructor() { } }", 14, .InvalidConstructor),
+        (r"class A { *'\x63onstructor'() { } }", 11, .InvalidConstructor),
+        (r"class A { '\x63onstructor'() { } constructor() { } }", 33, .InvalidConstructor),
+        (r"class A { #\u0063onstructor }", 10, .InvalidConstructor),
+        ("class A { #constructor }", 10, .InvalidConstructor),
+        (r"class A { '\x63onstructor'() { super() } }", 31, .SuperOutOfPlace),
+    ]
+    assert wrong_errors(cases) == ""
+    let sources: Vec<str> = [
+        r"class A extends B { '\x63onstructor'() { super() } }",
+        r"class A extends B { \u0063onstructor() { super() } }",
+        r"class A { static '\x63onstructor'() { } }",
+        r"class A { 'protot\u0079pe'() { } }",
+        r"class A { static '\x70rototypes' }",
+        "class A { static ['prototype'] }",
+        "class A { constructor() { } static constructor() { } }",
+        "class A { ['constructor'] = 1 }",
+    ]
+    assert refused_sources(sources, .Script) == ""
+}

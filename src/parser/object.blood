@@ -1,0 +1,122 @@
+namespace lava
+
+priv fn parse_object(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    let protos = parser.protos.count
+    advance(mut parser)?
+    while parser.token.kind != .RightBrace {
+        let item = if parser.token.kind == .Ellipsis { parse_item(mut parser)? } else { parse_property(mut parser)? }
+        parser.pending.push(item)
+        if parser.token.kind != .RightBrace { expect(mut parser, .Comma)? }
+    }
+    advance(mut parser)?
+    let properties = close_list(mut parser.tree, mut parser.pending, from)
+    let object = finish(mut parser, start, .Object { properties })
+    if parser.protos.count - protos > 1 { note_protos(mut parser, object, properties)? }
+    object
+}
+
+// The words before the name of a method.
+@derive(Copy)
+priv struct MethodHead {
+    kind: MethodKind = .Method,
+    function: FunctionKind = .Normal,
+}
+
+priv fn parse_property(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let word = parser.token
+    let head = MethodHead {}
+    let has_head = false
+    let key: Option<NodeId> = .None
+    if word.kind is .Get | .Set | .Async | .Star {
+        advance(mut parser)?
+        if word.kind == .Star {
+            head.function = .Generator
+            has_head = true
+        } else if ends_key(parser.token.kind) {
+            key = .Some(push_node(mut parser.tree, word.start, word.end, .Name { has_escape: false }))
+        } else {
+            head = parse_method_head(mut parser, word)?
+            has_head = true
+        }
+        if key is .None { word = parser.token }
+    }
+    let is_computed = key is .None && word.kind == .LeftBracket
+    let name = if key is .Some(known) { known } else { parse_key(mut parser)? }
+    if has_head || parser.token.kind is .LeftParen | .Less {
+        let function = parse_method(mut parser, head, false)?
+        return finish(mut parser, start, .ObjectMethod { key: name, function, kind: head.kind, is_computed })
+    }
+    if eat(mut parser, .Colon)? {
+        if is_proto(parser.source, word)? { parser.protos.count += 1 }
+        let value = parse_expression<Fresh>(mut parser, .Assignment)?
+        return finish(mut parser, start, .Property { key: name, value, is_computed, is_shorthand: false })
+    }
+    parse_shorthand(mut parser, word, name)?
+}
+
+// `get`, `set` and `async` are the name itself before one of these.
+@inline
+priv fn ends_key(kind: Token.Kind) -> bool {
+    kind is .LeftParen | .Comma | .RightBrace | .Colon | .Assign | .Semicolon | .Less | .Question | .Bang
+}
+
+priv fn parse_method_head(mut parser: Parser, word: Token) -> MethodHead fails { Error } {
+    match word.kind {
+        .Get => MethodHead { kind: .Get },
+        .Set => MethodHead { kind: .Set },
+        _ => {
+            if parser.token.after_line_break { fail unexpected(parser) }
+            MethodHead { function: function_kind(true, eat(mut parser, .Star)?) }
+        },
+    }
+}
+
+priv fn parse_method(mut parser: Parser, head: MethodHead, has_super_call: bool) -> NodeId fails { Error } {
+    let (signature, body) = parse_method_parts(mut parser, head, has_super_call)?
+    let node = parser.tree.node(signature)
+    let start = node.start
+    let .Some(body) = body else { fail Error { at: node.end, kind: .Expected { token: .LeftBrace } } }
+    finish(mut parser, start, .FunctionExpression { name: .None, signature, body })
+}
+
+priv fn parse_method_parts(
+    mut parser: Parser,
+    head: MethodHead,
+    has_super_call: bool,
+) -> (NodeId, Option<NodeId>) fails { Error } {
+    let start = parser.token.start
+    let plain = context_of(head.function, parser.context.is_strict)
+    let context = Context { has_super_property: true, has_super_call, ..plain }
+    let (signature, body) = parse_function_rest(mut parser, head.function, start, context)?
+    check_accessor(parser.tree, signature, head.kind)?
+    (signature, body)
+}
+
+// https://tc39.es/ecma262/#prod-MethodDefinition: a getter has no parameter, a setter one.
+priv fn check_accessor(tree: Tree, signature: NodeId, kind: MethodKind) fails { Error } {
+    let node = tree.node(signature)
+    let .Signature { parameters, .. } = node.data else { return }
+    if kind is .Method | .Constructor { return }
+    let list = tree.list(parameters)
+    let first: u64 = if list.len() > 0 && tree.node(list[0]).data is .ThisParameter { .. } { 1 } else { 0 }
+    let count = list.len() - first
+    let is_right = if kind == .Get {
+        count == 0
+    } else {
+        count == 1 && !(tree.node(list[first]).data is .Rest { .. } | .TypeParameters { .. })
+    }
+    if !is_right { fail Error { at: node.start, kind: .InvalidAccessor } }
+}
+
+priv fn parse_shorthand(mut parser: Parser, word: Token, key: NodeId) -> NodeId fails { Error } {
+    if !can_name(parser, word.kind) { fail unexpected(parser) }
+    let value = add_name(mut parser, word, .Reference)?
+    if parser.token.kind == .Assign {
+        parser.open_defaults += 1
+        value = parse_default(mut parser, word.start, value)?
+    }
+    finish(mut parser, word.start, .Property { key, value, is_computed: false, is_shorthand: true })
+}

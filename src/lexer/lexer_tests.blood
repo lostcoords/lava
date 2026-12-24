@@ -1,0 +1,142 @@
+namespace lava
+
+priv fn kinds_of(source: str, mode: Lexer.Mode) -> str {
+    let bytes = std.bytes.of_str(source)
+    let lexer = Lexer.new(bytes.view_of(), mode)
+    let names: Vec<str> = []
+    loop {
+        let token = try { lexer.next()? } catch {
+            Error { at, kind } => {
+                names.push("$kind at $at")
+                break
+            },
+        }
+        if token.kind == .End { break }
+        names.push(token.kind.name())
+    }
+    std.text.join(names, " ")
+}
+
+test "a problem has its kind and offset" {
+    let cases = [
+        (" \"a", "Kind.UnterminatedString at 1"),
+        ("'a\nb'", "Kind.UnterminatedString at 0"),
+        ("'\\", "Kind.UnterminatedString at 0"),
+        ("'a\\xg1'", "Kind.InvalidEscape at 2"),
+        ("'\\u{110000}'", "Kind.InvalidEscape at 1"),
+        ("`a", "Kind.UnterminatedTemplate at 0"),
+        ("/* a *", "Kind.UnterminatedComment at 0"),
+        ("0x", "Kind.InvalidNumber at 0"),
+        ("0x1é", "Kind.InvalidNumber at 0"),
+        ("0x1g", "Kind.InvalidNumber at 0"),
+        ("1x2", "Kind.InvalidNumber at 0"),
+        ("0_1", "Kind.InvalidNumber at 0"),
+        ("1_", "Kind.InvalidNumber at 1"),
+        ("1__0", "Kind.InvalidNumber at 1"),
+        ("1._5", "Kind.InvalidNumber at 0"),
+        ("1.5n", "Kind.InvalidNumber at 0"),
+        ("1e", "Kind.InvalidNumber at 0"),
+        ("08n", "Kind.InvalidNumber at 0"),
+        ("0b12", "Kind.InvalidNumber at 0"),
+        ("3in", "Kind.InvalidNumber at 0"),
+        ("3é", "Kind.InvalidNumber at 0"),
+        ("# a", "Kind.InvalidCharacter at 0"),
+        ("#1", "Kind.InvalidCharacter at 0"),
+        ("€", "Kind.InvalidCharacter at 0"),
+        ("\\u0031a", "Kind.InvalidEscape at 0"),
+        ("\x01", "Kind.InvalidCharacter at 0"),
+    ]
+    for (source, problem) in cases { assert kinds_of(source, .Script) == problem }
+}
+
+// https://tc39.es/ecma262/#sec-html-like-comments
+test "only a script has HTML-like comments" {
+    assert kinds_of("a <!-- b", .Script) == "identifier"
+    assert kinds_of("a <!-- b", .Module) == "identifier < ! -- identifier"
+    assert kinds_of("--> b", .Script) == ""
+    assert kinds_of("a\n /* */ --> b", .Script) == "identifier"
+    assert kinds_of("a /*\n*/ --> b", .Script) == "identifier"
+    assert kinds_of("a --> b", .Script) == "identifier -- > identifier"
+    assert kinds_of("a\n--> b", .Module) == "identifier -- > identifier"
+}
+
+priv const TOKEN_PIECES: [str; 28] = [
+    "a", "if", "é", "\\u0061", "0", "1.5", "'s'", "`t`", "#p", "+", "=", ">", "?.", "...", "(", "}", " ", "    ", "\t",
+    "\n", "\r\n", "\u{2028}", "\u{A0}", "//c\n", "/*c*/", "/*\n*/", "/", "instanceof",
+]
+
+priv fn token_sources(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(40) { s.push(TOKEN_PIECES[t.pick(28)]) }
+    s
+}
+
+priv fn is_trivia(source: [u8], comments: [Comment], from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        let start = at
+        for c in comments {
+            if c.start.to_u64() == at { at = c.end.to_u64() }
+        }
+        if at > start { continue }
+        let decoded = char_at(source, at)
+        if !is_space(decoded.c) && line_break_len(source, at) == 0 { return false }
+        at += decoded.len
+    }
+    at == to
+}
+
+test "tokens are in order and only trivia lies between them" (seed: u64) {
+    verify.property(seed: seed, trials: 1000) { mut t =>
+        let bytes = std.bytes.of_str(token_sources(mut t))
+        let source = bytes.view_of()
+        let lexer = Lexer.new(source, .Script)
+        let end: u64 = 0
+        let ok = true
+        loop {
+            let token = try { lexer.next()? } catch { Error { .. } => break }
+            let start = token.start.to_u64()
+            ok = ok && start >= end && is_trivia(source, lexer.comments.view_of(), end, start)
+            end = token.end.to_u64()
+            if token.kind == .End {
+                ok = ok && end == source.len()
+                break
+            }
+            ok = ok && end > start
+        }
+        ok
+    }
+}
+
+// The end and the line break of a comment, by the plain way.
+priv fn comment_by_bytes(source: [u8]) -> str {
+    let has_line_break = false
+    for at in 2..source.len() {
+        if source[at] == '/' && source[at - 1] == '*' && at > 2 { return "${at + 1} $has_line_break" }
+        has_line_break = has_line_break || line_break_len(source, at) > 0
+    }
+    "none"
+}
+
+priv fn comment_by_blocks(source: [u8]) -> str {
+    let comments: Vec<Comment> = []
+    let trivia = skip_block_comment(source, 0, mut comments) catch { Error { .. } => return "none" }
+    "${comments[0].end} ${trivia.has_line_break}"
+}
+
+test "a comment of any length ends at its first close and knows its line breaks" {
+    let marks = [
+        "", "\n", "\r", "\u{2028}", "\u{2029}", "\u{2014}", "\u{2014}\u{2028}", "/", "*", "/*", "*/", "\u{2014}*/\n",
+    ]
+    for mark in marks {
+        for before in 0..135 {
+            for after in [0u64, 1, 2, 60, 63, 64, 130] {
+                let source = "/*${"c".repeat(before)}$mark${"c".repeat(after)}*/\u{2028}\n${"d".repeat(after)}"
+                let bytes = std.bytes.of_str(source)
+                assert comment_by_blocks(bytes) == comment_by_bytes(bytes)
+                let open = std.bytes.of_str("/*${"c".repeat(before)}$mark${"c".repeat(after)}")
+                assert comment_by_blocks(open) == comment_by_bytes(open)
+            }
+        }
+    }
+}

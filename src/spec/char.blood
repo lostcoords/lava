@@ -1,0 +1,10 @@
+namespace lava
+
+@inline(always)
+priv fn byte_at(source: [u8], at: u64) -> u8 {
+    if at < source.len() { source[at] } else { 0 }
+}
+
+priv fn char_at(source: [u8], at: u64) -> std.text.Decoded {
+    std.bytes.decode_utf8_at(source, at) ?? std.text.Decoded { c: std.text.Char(0xFFFD), len: 1 }
+}

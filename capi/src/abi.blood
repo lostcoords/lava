@@ -1,0 +1,508 @@
+/// The exports that `lava.c` and `npm/src/lava.js` are built on. Arrays are returned as pairs of an address and a
+/// length. They are not copied, and stay valid until `lava_abi_free` or `lava_abi_pattern_free`. A missing id is
+/// `NONE`.
+namespace lava.capi
+
+priv const START: lava.Location = lava.Location { line: 1, column: 1 }
+priv const NONE: u32 = std.u32.MAX
+
+priv struct Parsed {
+    source: Vec<u8>,
+    parts: lava.TreeParts,
+    found: Found,
+}
+
+// What was asked for after the parse.
+priv struct Found {
+    // In the order of the source, of a tree that goes on after them.
+    errors: Vec<lava.Error> = [],
+    recovers: bool = false,
+    // Where the last error was that somebody asked for: the next one is counted from there.
+    last_at: u32 = 0,
+    last_place: lava.Location = START,
+    semantics: Option<lava.Semantics> = .None,
+    record: Option<Record> = .None,
+}
+
+// Runs `use` with the tree of a handle. A trap in it would lose the tree, so each `use` checks its numbers first.
+priv fn with_tree<T>(handle: u64, use: (lava.Tree, mut Found) -> T) -> T {
+    let Parsed { source, parts, found } = std.hot.box_take<Parsed>(handle)
+    let tree = lava.Tree.from_parts(move parts, source.view_of())
+    let result = use(tree, mut found)
+    let parts = tree.into_parts()
+    std.hot.box_put(handle, Parsed { source: move source, parts: move parts, found: move found })
+    result
+}
+
+// Writes where `items` are and how many to the pair `index` of `out`. The caller gives room for each pair.
+priv fn put<T: Copy>(out: std.ffi.MutPtr<u64>, index: u64, move items: [T]) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<[T]>(out.raw() + 16 * index).write(move items)
+}
+
+priv fn put_error(out: std.ffi.MutPtr<u32>, error: lava.Error, source: [u8], mut message: [u8]) needs { std.Unsafe } {
+    let place = error.location(source)
+    put_message(out, error.at, place, error.message(source), mut message)
+}
+
+priv fn put_message(
+    out: std.ffi.MutPtr<u32>,
+    at: u32,
+    place: lava.Location,
+    words: str,
+    mut message: [u8],
+) needs { std.Unsafe } {
+    let length = std.text.floor_char_boundary(words, message.len())
+    let _ = std.slice.copy_from(mut message, std.bytes.of_str(words)[..length])
+    out.write_at(0, at)
+    out.write_at(1, place.line)
+    out.write_at(2, place.column)
+    out.write_at(3, length.to_u32())
+}
+
+// As `snprintf`: what fits goes to `into`, and the whole length comes back.
+priv fn copy_to(mut into: [u8], text: [u8]) -> u64 {
+    let _ = std.slice.copy_from(mut into, text)
+    text.len()
+}
+
+// Names with a zero after each. No name has one.
+priv fn names_of(joined: [u8]) -> Vec<str> {
+    let names = std.text.from_utf8_lossy(joined).split("\0")
+    let _ = names.try_pop()
+    names
+}
+
+priv fn node_of(id: u32) -> lava.NodeId { std.arena.Ordinal.of(id.to_u64()) }
+
+priv fn has_node(tree: lava.Tree, id: u32) -> bool {
+    id.to_u64() < tree.nodes().len()
+}
+
+/// The version in `package.blood`, with one byte for each of its three numbers: 0.1.0 is `0x000100`.
+@export("lava_abi_version")
+pub fn version() -> u32 { 0x000100 }
+
+/// Parses `source`. Returns a handle and writes four pairs to `out`: nodes, lists, comments and the copy of the source.
+///
+/// `goal` and `dialect` are the indexes of the variants of `lava.Goal` and `lava.Dialect`. `place` has one bit for each
+/// field of `lava.EvalPlace`, the first field in the lowest bit. `private_names` has a zero byte after each name.
+///
+/// On a syntax error it returns 0, writes the message to `message`, and writes four numbers to `error`: offset, line,
+/// column and the length of the message. With `recovers`, it returns a tree in that case too: see `lava_abi_error`.
+@export("lava_abi_parse")
+pub fn parse(
+    source: [u8],
+    goal: u32,
+    dialect: u32,
+    has_jsx: bool,
+    body_start: u32,
+    out: std.ffi.MutPtr<u64>,
+    error: std.ffi.MutPtr<u32>,
+    mut message: [u8],
+    place: u32,
+    private_names: [u8],
+    recovers: bool,
+) -> u64 {
+    assert HAS_SIZES
+    provide { std.Unsafe } {
+        if goal > 4 || dialect > 2 {
+            put_message(error, 0, START, "There is no such goal or dialect", mut message)
+            return 0
+        }
+        let options = lava.Options {
+            goal: goal_of(goal, body_start),
+            dialect: lava.Dialect.of(dialect.to_u64()),
+            has_jsx,
+            place: place_of(place),
+        }
+        let own = source.to_vec()
+        let names = names_of(private_names)
+        let outer: Option<[str]> = if names.len() > 0 { .Some(names.view_of()) } else { .None }
+        let lava.Recovered { tree, errors } = if recovers {
+            lava.parse_recovering(own.view_of(), options, outer)
+        } else {
+            let tree = lava.parse(own.view_of(), options, outer) catch {
+                found => {
+                    put_error(error, found, own.view_of(), mut message)
+                    return 0
+                }
+            }
+            lava.Recovered { tree, errors: [] }
+        }
+        put(out, 0, tree.nodes())
+        put(out, 1, tree.lists())
+        put(out, 2, tree.comments.view_of())
+        put(out, 3, own.view_of())
+        let parts = tree.into_parts()
+        let found = Found { errors: move errors, recovers }
+        std.hot.box_new_shared(Parsed { source: move own, parts: move parts, found: move found })
+    }
+}
+
+priv fn goal_of(number: u32, body_start: u32) -> lava.Goal {
+    match number {
+        1 => .Module,
+        2 => .FunctionBody,
+        3 => .Function { body_start },
+        4 => .Expression,
+        _ => .Script,
+    }
+}
+
+priv fn place_of(bits: u32) -> lava.EvalPlace {
+    lava.EvalPlace {
+        is_strict: bits & 1 != 0,
+        has_await: bits & 2 != 0,
+        has_yield: bits & 4 != 0,
+        has_new_target: bits & 8 != 0,
+        has_super_property: bits & 16 != 0,
+        has_super_call: bits & 32 != 0,
+        refuses_arguments: bits & 64 != 0,
+    }
+}
+
+/// Writes the error `index` of a tree that was parsed with `recovers`, in the format of `lava_abi_parse`. Returns the
+/// number of errors. If `index` is out of range, nothing is written.
+@export("lava_abi_error")
+pub fn error_at(handle: u64, index: u32, error: std.ffi.MutPtr<u32>, mut message: [u8]) -> u32 {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut found =>
+            let at = index.to_u64()
+            if at < found.errors.len() {
+                let one = found.errors[at]
+                move_place(mut found, tree.source(), one.at)
+                put_message(error, one.at, found.last_place, one.message(tree.source()), mut message)
+            }
+            found.errors.len().to_u32()
+        }
+    }
+}
+
+priv fn move_place(mut found: Found, source: [u8], at: u32) {
+    if at < found.last_at {
+        found.last_at = 0
+        found.last_place = START
+    }
+    let from = found.last_at.to_u64()
+    let step = lava.Location.at(source[from..], at - found.last_at)
+    let column = if step.line == 1 { found.last_place.column + step.column - 1 } else { step.column }
+    found.last_place = lava.Location { line: found.last_place.line + step.line - 1, column }
+    found.last_at = at
+}
+
+/// Writes the pair of `Tree.import_expressions` to `out`. Returns two flags: bit 0 is `has_module_syntax`, and bit 1 is
+/// `is_strict`.
+@export("lava_abi_facts")
+pub fn facts(handle: u64, out: std.ffi.MutPtr<u64>) -> u32 {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut _ =>
+            put(out, 0, tree.import_expressions.view_of())
+            (if tree.has_module_syntax { 1 } else { 0 }) | (if tree.is_strict { 2 } else { 0 })
+        }
+    }
+}
+
+/// Runs `lava.analyze`. Returns true and writes five pairs to `out`: scopes, symbols, references, redeclarations and
+/// `Semantics.all_meanings`, which is empty for JavaScript. `parameters` has a zero byte after each name.
+///
+/// On an error it returns false and writes the error as `lava_abi_parse` does. A tree that was parsed with `recovers`
+/// always succeeds, and the errors are added to those of `lava_abi_error`.
+@export("lava_abi_analyze")
+pub fn analyze(
+    handle: u64,
+    out: std.ffi.MutPtr<u64>,
+    error: std.ffi.MutPtr<u32>,
+    mut message: [u8],
+    parameters: [u8],
+) -> bool {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut found =>
+            let names = names_of(parameters)
+            let lava.Analyzed { semantics: all, errors } = if found.recovers {
+                lava.analyze_recovering(tree, .Some(names.view_of()))
+            } else {
+                let semantics = lava.analyze(tree, .Some(names.view_of())) catch {
+                    wrong => {
+                        put_error(error, wrong, tree.source(), mut message)
+                        return false
+                    }
+                }
+                lava.Analyzed { semantics, errors: [] }
+            }
+            for one in errors { found.errors.push(one) }
+            found.errors.sort_by_key { one => one.at }
+            put(out, 0, all.scopes())
+            put(out, 1, all.symbols())
+            put(out, 2, all.references())
+            put(out, 3, all.redeclarations())
+            put(out, 4, all.all_meanings())
+            found.semantics = .Some(move all)
+            true
+        }
+    }
+}
+
+/// The id of the symbol with this name in `scope`, or `NONE`. Parent scopes are not searched.
+@export("lava_abi_symbol_named")
+pub fn symbol_named(handle: u64, scope: u32, name: [u8]) -> u32 {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut found => match found.semantics {
+            .Some(all) if scope.to_u64() < all.scopes().len() =>
+                match all.symbol_named(tree, std.arena.Ordinal.of(scope.to_u64()), name) {
+                    .Some(id) => id.index().to_u32(),
+                    .None => NONE,
+                },
+            _ => NONE,
+        } }
+    }
+}
+
+/// Writes the name of a symbol to the pair at `out`. Returns false if there is no such symbol.
+@export("lava_abi_symbol_name")
+pub fn symbol_name(handle: u64, symbol: u32, out: std.ffi.MutPtr<u64>) -> bool {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut found => match found.semantics {
+            .Some(all) if symbol.to_u64() < all.symbols().len() => {
+                put(out, 0, all.name_of(tree, std.arena.Ordinal.of(symbol.to_u64())))
+                true
+            },
+            _ => false,
+        } }
+    }
+}
+
+/// The id that belongs to a node, or `NONE`. `kind` selects the scope that it opens (0), the symbol that it declares
+/// (1) or its reference (2).
+@export("lava_abi_link")
+pub fn link(handle: u64, kind: u32, node: u32) -> u32 {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut found =>
+            let index: Option<u64> = match found.semantics {
+                .Some(all) if has_node(tree, node) => match kind {
+                    0 => if all.scope_of(tree, node_of(node)) is .Some(id) { .Some(id.index()) } else { .None },
+                    1 => if all.symbol_of(tree, node_of(node)) is .Some(id) { .Some(id.index()) } else { .None },
+                    2 => if all.reference_of(tree, node_of(node)) is .Some(id) { .Some(id.index()) } else { .None },
+                    _ => .None,
+                },
+                _ => .None,
+            }
+            if index is .Some(at) { at.to_u32() } else { NONE }
+        }
+    }
+}
+
+/// Writes the result of `Tree.text` to the pair at `out`. Returns false if the node has no text.
+@export("lava_abi_text")
+pub fn text(handle: u64, node: u32, out: std.ffi.MutPtr<u64>) -> bool {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut _ =>
+            let found: Option<[u8]> = if has_node(tree, node) { tree.text(node_of(node)) } else { .None }
+            if found is .Some(value) { put(out, 0, value) }
+            found is .Some(_)
+        }
+    }
+}
+
+/// Writes the decimal digits of a `BigInt` to `into`, as many as fit. Returns the total number of digits, or 0 for
+/// other nodes.
+@export("lava_abi_big_int")
+pub fn big_int(handle: u64, node: u32, mut into: [u8]) -> u64 {
+    let digits = provide { std.Unsafe } {
+        with_tree(handle) { tree, mut _ =>
+            if has_node(tree, node) && tree.big_int(node_of(node)) is .Some(value) { value.to_str() } else { "" }
+        }
+    }
+    copy_to(mut into, std.bytes.of_str(digits))
+}
+
+/// Writes the ids of the children of a node to `into`, as many as fit. Returns the total number of children.
+@export("lava_abi_children")
+pub fn children(handle: u64, node: u32, mut into: [u32]) -> u64 {
+    let found = provide { std.Unsafe } {
+        with_tree(handle) { tree, mut _ =>
+            let ids: Vec<lava.NodeId> = []
+            if has_node(tree, node) { tree.children_into(node_of(node), mut ids) }
+            move ids
+        }
+    }
+    for i in 0..std.num.min(found.len(), into.len()) { into[i] = found[i].index().to_u32() }
+    found.len()
+}
+
+/// The variant of a `lava.ImportName`.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum ImportKind { Default, Namespace, Source, Name }
+
+/// The variant of a `lava.ExportName`.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum ExportKind { Default, Star, Name }
+
+/// `lava.ModuleRequest` with a C layout.
+@repr(C)
+@derive(Copy)
+pub struct ModuleRequest {
+    pub statement: lava.NodeId,
+    pub specifier: lava.NodeId,
+    pub phase: lava.ImportPhase,
+    pub is_type: bool,
+}
+
+/// `lava.ImportEntry` with a C layout. `name` is only set for the kind `Name`.
+@repr(C)
+@derive(Copy)
+pub struct ImportEntry {
+    pub statement: lava.NodeId,
+    pub specifier: lava.NodeId,
+    pub name: Option<lava.NodeId>,
+    pub local: lava.NodeId,
+    pub kind: ImportKind,
+    pub is_type: bool,
+}
+
+/// `lava.ExportEntry` with a C layout. For a variable of this module, `specifier` is none and `source_name` is the
+/// variable, or none for the value of an `export default`. For a re-export, `source_kind` and `source_name` describe
+/// the export of the other module.
+@repr(C)
+@derive(Copy)
+pub struct ExportEntry {
+    pub statement: lava.NodeId,
+    pub name: Option<lava.NodeId>,
+    pub specifier: Option<lava.NodeId>,
+    pub source_name: Option<lava.NodeId>,
+    pub kind: ExportKind,
+    pub source_kind: ImportKind,
+    pub is_type: bool,
+}
+
+priv fn check_sizes() -> bool {
+    assert std.mem.size_of<ModuleRequest>() == 12
+    assert std.mem.size_of<ImportEntry>() == 20
+    assert std.mem.size_of<ExportEntry>() == 20
+    assert std.mem.size_of<lava.Piece>() == 28
+    true
+}
+
+priv const HAS_SIZES: bool = check_sizes()
+
+priv struct Record {
+    requests: Vec<ModuleRequest>,
+    imports: Vec<ImportEntry>,
+    exports: Vec<ExportEntry>,
+}
+
+/// Writes three pairs to `out`: the requests, imports and exports of a module, which are empty for other goals. Always
+/// returns true. `lava.c` treats false as a trap in the library.
+@export("lava_abi_module_record")
+pub fn module_record(handle: u64, out: std.ffi.MutPtr<u64>) -> bool {
+    provide { std.Unsafe } {
+        with_tree(handle) { tree, mut found =>
+            let record = flat_record(tree.module_record())
+            put(out, 0, record.requests.view_of())
+            put(out, 1, record.imports.view_of())
+            put(out, 2, record.exports.view_of())
+            found.record = .Some(move record)
+            true
+        }
+    }
+}
+
+priv fn flat_record(record: lava.ModuleRecord) -> Record {
+    let requests = [
+        ModuleRequest {
+            statement: one.statement,
+            specifier: one.specifier,
+            phase: one.phase,
+            is_type: one.is_type,
+        }
+        for one in record.requests
+    ]
+    let imports: Vec<ImportEntry> = []
+    for one in record.imports {
+        let (kind, name) = flat_import(one.name)
+        let lava.ImportEntry { statement, specifier, local, is_type, .. } = one
+        imports.push(ImportEntry { statement, specifier, name, local, kind, is_type })
+    }
+    let exports: Vec<ExportEntry> = []
+    for one in record.exports {
+        let (kind, name): (ExportKind, Option<lava.NodeId>) = match one.name {
+            .Default => (.Default, .None),
+            .Star => (.Star, .None),
+            .Name { id } => (.Name, .Some(id)),
+        }
+        let (specifier, (source_kind, source_name)): (Option<lava.NodeId>, (ImportKind, Option<lava.NodeId>)) =
+            match one.from {
+                .Local { name } => (.None, (.Name, name)),
+                .Module { specifier, name } => (.Some(specifier), flat_import(name)),
+            }
+        let (statement, is_type) = (one.statement, one.is_type)
+        exports.push(ExportEntry { statement, name, specifier, source_name, kind, source_kind, is_type })
+    }
+    Record { requests: move requests, imports: move imports, exports: move exports }
+}
+
+priv fn flat_import(name: lava.ImportName) -> (ImportKind, Option<lava.NodeId>) {
+    match name {
+        .Default => (.Default, .None),
+        .Namespace => (.Namespace, .None),
+        .Source => (.Source, .None),
+        .Name { id } => (.Name, .Some(id)),
+    }
+}
+
+/// Frees a tree with its semantics and module record. The handle and all arrays of the tree become invalid.
+@export("lava_abi_free")
+pub fn free(handle: u64) { std.hot.box_drop<Parsed>(handle) }
+
+/// Parses a RegExp pattern. `mode` is the index of the variant of `lava.Pattern.Mode`. Returns a handle, and writes two
+/// pairs to `out`, pieces and lists, followed by the number of capturing groups. Errors are reported as in
+/// `lava_abi_parse`.
+@export("lava_abi_pattern")
+pub fn pattern(
+    source: [u8],
+    mode: u32,
+    out: std.ffi.MutPtr<u64>,
+    error: std.ffi.MutPtr<u32>,
+    mut message: [u8],
+) -> u64 {
+    provide { std.Unsafe } {
+        if mode > 2 {
+            put_message(error, 0, START, "There is no such mode", mut message)
+            return 0
+        }
+        let found = lava.Pattern.parse(source, lava.Pattern.Mode.of(mode.to_u64())) catch {
+            wrong => {
+                put_error(error, wrong, source, mut message)
+                return 0
+            }
+        }
+        out.write_at(4, found.group_count.to_u64())
+        put(out, 0, found.pieces())
+        put(out, 1, found.lists())
+        std.hot.box_new_shared(move found)
+    }
+}
+
+/// Frees a pattern. The handle and its arrays become invalid.
+@export("lava_abi_pattern_free")
+pub fn pattern_free(handle: u64) { std.hot.box_drop<lava.Pattern>(handle) }
+
+/// Writes the name of a group to `into`, as many bytes as fit. `at` is the name offset of a piece, and `source` is the
+/// pattern that was parsed. Returns the full length in bytes, or 0 if there is no name at `at`.
+@export("lava_abi_group_name")
+pub fn group_name(source: [u8], at: u32, mut into: [u8]) -> u64 {
+    if at == 0 || at.to_u64() >= source.len() { return 0 }
+    let name = lava.Pattern.group_name(source, at) catch { lava.Error { .. } => return 0 }
+    copy_to(mut into, std.bytes.of_str(name))
+}
+
+/// Writes the line and column of the byte `offset` to `out`, both counted from 1.
+@export("lava_abi_locate")
+pub fn locate(source: [u8], offset: u32, out: std.ffi.MutPtr<u32>) {
+    provide { std.Unsafe } {
+        let place = lava.Location.at(source, offset)
+        out.write_at(0, place.line)
+        out.write_at(1, place.column)
+    }
+}

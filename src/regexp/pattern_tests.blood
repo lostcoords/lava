@@ -1,0 +1,278 @@
+namespace lava
+
+priv fn pattern_error_of(text: str, mode: Pattern.Mode) -> str {
+    let bytes = std.bytes.of_str(text)
+    if (try Pattern.parse(bytes, mode)) is .Err(error) { "${error.kind} at ${error.at}" } else { "none" }
+}
+
+priv fn wrong_faults(cases: [(str, u32, Pattern.Fault)], mode: Pattern.Mode) -> str {
+    let wrong: Vec<str> = if cases.len() == 0 { ["no cases"] } else { [] }
+    for (text, at, fault) in cases {
+        let got = pattern_error_of(text, mode)
+        let kind: Error.Kind = .Pattern { fault }
+        if got != "$kind at $at" { wrong.push("$text: got $got, want $fault at $at") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+priv fn refused_patterns(texts: [str], mode: Pattern.Mode) -> str {
+    let wrong: Vec<str> = if texts.len() == 0 { ["no patterns"] } else { [] }
+    for text in texts {
+        let error = pattern_error_of(text, mode)
+        if error != "none" { wrong.push("$text: $error") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "a pattern that every mode refuses gives its fault and where it is" {
+    let cases: Vec<(str, u32, Pattern.Fault)> = [
+        ("(a", 0, .UnterminatedGroup),
+        ("a)", 1, .UnmatchedParenthesis),
+        ("a(?:b", 1, .UnterminatedGroup),
+        (r"[\k](?<a>b)", 1, .InvalidEscape),
+        ("(?-ii:a)", 4, .InvalidModifiers),
+        ("(?-mm:a)", 4, .InvalidModifiers),
+        ("(?-ss:a)", 4, .InvalidModifiers),
+        ("(?m-m:a)", 4, .InvalidModifiers),
+        ("(?s-s:a)", 4, .InvalidModifiers),
+        ("[a", 0, .UnterminatedClass),
+        ("a[b[", 1, .UnterminatedClass),
+        ("*", 0, .NothingToRepeat),
+        ("a|+", 2, .NothingToRepeat),
+        ("a**", 2, .NothingToRepeat),
+        ("(?:?)", 3, .NothingToRepeat),
+        ("^*", 1, .NothingToRepeat),
+        (r"\b+", 2, .NothingToRepeat),
+        ("(?<=a)*", 6, .NothingToRepeat),
+        ("{1}", 0, .NothingToRepeat),
+        ("a{2,1}", 1, .RepeatOutOfOrder),
+        ("[b-a]", 1, .RangeOutOfOrder),
+        ("(?a)", 2, .InvalidGroup),
+        ("(?", 2, .InvalidGroup),
+        ("(?i)", 2, .InvalidGroup),
+        ("(?ii:a)", 3, .InvalidModifiers),
+        ("(?i-i:a)", 4, .InvalidModifiers),
+        ("(?-:a)", 2, .InvalidModifiers),
+        ("(?i--m:a)", 4, .InvalidModifiers),
+        ("(?<a", 2, .InvalidGroupName),
+        ("(?<>a)", 2, .InvalidGroupName),
+        ("(?<1>a)", 2, .InvalidGroupName),
+        (r"(?<\x61>a)", 2, .InvalidGroupName),
+        ("(?<a>b)(?<a>c)", 10, .DuplicateGroupName),
+        (r"(?<a>b)|(?:(?<c>d)(?<\u0063>e))", 21, .DuplicateGroupName),
+        ("((?<a>b)|c)(?<a>d)", 14, .DuplicateGroupName),
+        (r"(?<a>b)\k<c>", 10, .UnknownGroupName),
+        (r"(?<a>b)\k", 9, .InvalidGroupName),
+        ("\\", 0, .LoneBackslash),
+    ]
+    for mode in [Pattern.Mode.Plain, Pattern.Mode.Unicode] { assert wrong_faults(cases, mode) == "" }
+}
+
+test "a pattern with u or v refuses what Annex B allows without them" {
+    let cases: Vec<(str, u32, Pattern.Fault)> = [
+        ("a{", 1, .NothingToRepeat),
+        ("]", 0, .LoneBracket),
+        ("a}", 1, .LoneBracket),
+        ("(?=a)*", 5, .NothingToRepeat),
+        (r"\1", 0, .UnknownGroup),
+        (r"(a)\2", 3, .UnknownGroup),
+        (r"\01", 0, .InvalidEscape),
+        (r"[\1]", 1, .InvalidEscape),
+        (r"\a", 0, .InvalidEscape),
+        (r"\-", 0, .InvalidEscape),
+        (r"\c", 0, .InvalidEscape),
+        (r"\c1", 0, .InvalidEscape),
+        (r"\x6", 0, .InvalidEscape),
+        (r"\u006", 0, .InvalidEscape),
+        (r"\u{110000}", 0, .InvalidEscape),
+        (r"\k<a>", 3, .UnknownGroupName),
+        (r"\p", 0, .InvalidProperty),
+        (r"\p{a}", 0, .InvalidProperty),
+        (r"\p{L", 0, .InvalidProperty),
+        (r"\p{sc=L}", 0, .InvalidProperty),
+        (r"\p{gc=Latin}", 0, .InvalidProperty),
+        (r"\p{Latin}", 0, .InvalidProperty),
+        (r"\p{L Lu}", 0, .InvalidProperty),
+        (r"\p{}", 0, .InvalidProperty),
+    ]
+    assert wrong_faults(cases, .Unicode) == ""
+    assert wrong_faults(cases, .Sets) == ""
+    let plain: Vec<str> = [text.clone() for (text, _, _) in cases]
+    assert refused_patterns(plain, .Plain) == ""
+    let properties: Vec<str> = [
+        r"\p{L}\P{Lu}\p{gc=Lu}\p{General_Category=Letter}",
+        r"\p{sc=Grek}\p{scx=Greek}\p{Script=Latin}",
+        r"\p{Script_Extensions=Zyyy}\P{ASCII}[\p{Any}]",
+    ]
+    assert refused_patterns(properties, .Unicode) == ""
+    let only_unicode: Vec<(str, u32, Pattern.Fault)> = [
+        (r"[\d-a]", 1, .InvalidRange),
+        (r"[a-\d]", 1, .InvalidRange),
+        (r"\p{RGI_Emoji}", 0, .InvalidProperty),
+        (r"(a)[(]\2", 6, .UnknownGroup),
+    ]
+    assert wrong_faults(only_unicode, .Unicode) == ""
+}
+
+test "a class with v has its own rules" {
+    let cases: Vec<(str, u32, Pattern.Fault)> = [
+        ("[(]", 1, .UnescapedInSet),
+        ("[a-]", 3, .UnescapedInSet),
+        ("[a|b]", 2, .UnescapedInSet),
+        ("[!!]", 1, .UnescapedInSet),
+        ("[&&a]", 1, .InvalidSetOperation),
+        ("[a&&&b]", 4, .InvalidSetOperation),
+        ("[a&&b--c]", 5, .InvalidSetOperation),
+        ("[ab&&c]", 3, .InvalidSetOperation),
+        ("[a&&bc]", 5, .InvalidSetOperation),
+        ("[a-b&&c]", 6, .InvalidSetOperation),
+        ("[b-a]", 1, .RangeOutOfOrder),
+        (r"[^\q{ab}]", 0, .NegatedStrings),
+        (r"[^\q{}]", 0, .NegatedStrings),
+        (r"[^[\q{ab}]]", 0, .NegatedStrings),
+        (r"[^\p{RGI_Emoji}]", 0, .NegatedStrings),
+        (r"\P{RGI_Emoji}", 0, .NegatedStrings),
+        (r"[\q{\d}]", 4, .InvalidEscape),
+        (r"[\q]", 1, .InvalidEscape),
+        ("[[a]", 0, .UnterminatedClass),
+        (r"[\q{a", 1, .UnterminatedClass),
+    ]
+    assert wrong_faults(cases, .Sets) == ""
+    let right: Vec<str> = [
+        "[]", "[^]", "[a&&b&&[c]]", "[a--b--[^c]]", r"[^\q{ab}&&a]", r"[^a--\q{ab}]", r"[^\q{a|b}]", r"[\q{}]",
+        r"[\&\-\!\~]", "[&]", "[a&b]", "[a-b]", r"[\q{ab|\u{61}}]", r"[\b]", "[^^]", r"\p{RGI_Emoji}",
+        r"[\p{L}--[a-z]]",
+    ]
+    assert refused_patterns(right, .Sets) == ""
+}
+
+test "a name may come twice when only one of the two can match" {
+    let right: Vec<str> = [
+        "(?<a>b)|(?<a>c)", r"(?:(?<a>b)|(?<a>c))\k<a>", "((?<a>b)|(?<a>c))|(?<a>d)", r"\k<a>(?<a>b)", r"(?<a>\k<a>)",
+        r"(?<\ud835\udc9c>a)", "(?<𝒜>a)", r"(?<\u{1d49c}>a)", "(?<$>a)", "(?<_1>a)",
+    ]
+    assert refused_patterns(right, .Plain) == ""
+    assert refused_patterns(right, .Unicode) == ""
+}
+
+// The values of the characters and ranges of a pattern, in order.
+priv fn values_of(source: [u8], mode: Pattern.Mode) -> str fails { Error } {
+    let values: Vec<str> = []
+    for piece in Pattern.parse(source, mode)?.pieces() {
+        match piece.data {
+            .Character { value } => values.push("$value"),
+            .Range { first, last } => values.push("$first-$last"),
+            .Reference { index } => values.push("group $index"),
+            _ => (),
+        }
+    }
+    std.text.join(values, " ")
+}
+
+test "a character is a UTF-16 unit without u and v, and a code point with them" {
+    assert values_of(std.bytes.of_str("😀"), .Plain)? == "55357 56832"
+    assert values_of(std.bytes.of_str("[😀]"), .Plain)? == "55357 56832"
+    assert values_of(std.bytes.of_str("😀"), .Unicode)? == "128512"
+    assert values_of(std.bytes.of_str("[😀-😁]"), .Unicode)? == "128512-128513"
+    assert pattern_error_of("[😀-😁]", .Plain) == "Kind.Pattern { fault: Fault.RangeOutOfOrder } at 1"
+    assert values_of(std.bytes.of_str(r"\ud83d\ude00"), .Plain)? == "55357 56832"
+    assert values_of(std.bytes.of_str(r"\ud83d\ude00"), .Sets)? == "128512"
+    assert values_of(std.bytes.of_str(r"\ud83d\u{de00}"), .Unicode)? == "55357 56832"
+    // Halves in WTF-8, as `new RegExp("\ud83d")` gives them.
+    assert values_of([0xED, 0xA0, 0xBD, 'a', 0xED, 0xB8, 0x80], .Unicode)? == "55357 97 56832"
+}
+
+test "an escape has the value that Annex B gives it" {
+    assert values_of(std.bytes.of_str(r"\0\1\01\377\400\8\c\cA[\c1\c_\b]"), .Plain)?
+        == "0 1 1 255 32 48 56 92 99 1 17 31 8"
+    assert values_of(std.bytes.of_str(r"(a)\1\2\10"), .Plain)? == "97 group 1 2 8"
+    assert values_of(std.bytes.of_str(r"\1(a)[(]\2(?:b)(?<c>d)"), .Plain)? == "group 1 97 40 group 2 98 100"
+    assert values_of(std.bytes.of_str(r"\k\x6\u{61}\u006[\d-a]"), .Plain)?
+        == "107 120 54 117 117 48 48 54 45 97"
+}
+
+test "a pattern of a literal gives its error at its place in the source" {
+    assert wrong_errors([
+        ("a = /(/", 5, .Pattern { fault: .UnterminatedGroup }),
+        ("/a/; /b**/", 8, .Pattern { fault: .NothingToRepeat }),
+        ("/]/u", 1, .Pattern { fault: .LoneBracket }),
+        ("/[[a]/v", 1, .Pattern { fault: .UnterminatedClass }),
+        (r"(b); /\1/u", 6, .Pattern { fault: .UnknownGroup }),
+        (r"/(a)\1/u; /\1/u", 11, .Pattern { fault: .UnknownGroup }),
+        (r"/(?<a>b)/; /(?<c>d)\k<a>/", 22, .Pattern { fault: .UnknownGroupName }),
+        ("/a/; /b/; /(?<c>d)\\k<e>/", 21, .Pattern { fault: .UnknownGroupName }),
+    ]) == ""
+    let right: Vec<str> = [
+        "/]/", "/[]/", "/(?<a>b)/; /(?<a>b)/", r"/(?<a>b)\k<a>/; /c/", "/=/", "/[/]/u; /a/", r"/\//u",
+    ]
+    assert refused_sources(right, .Script) == ""
+}
+
+test "groups and classes that are nested too deep give an error" {
+    for (open, mode) in [("(", Pattern.Mode.Plain), ("(?:", .Unicode), ("[", .Sets), ("(?=a|", .Plain)] {
+        let error = pattern_error_of(std.text.repeat(open, 200_000), mode)
+        assert error.starts_with("Kind.TooDeep")
+    }
+    // The levels of the code around a literal count too.
+    let around = "${std.text.repeat("(", 1500)}/${std.text.repeat("(", 1000)}"
+    let whole = "$around${std.text.repeat(")", 1000)}/${std.text.repeat(")", 1500)}"
+    assert error_of(whole, .Script) is .Some(_)
+    let deep = "${std.text.repeat("(", 500)}a${std.text.repeat(")", 500)}"
+    assert refused_patterns([deep.clone(), std.text.repeat("(a)", 5000), std.text.repeat("[[a]]", 5000)], .Sets) == ""
+}
+
+test "a pattern keeps what its signs mean" {
+    let cases: Vec<(str, str)> = [
+        ("^", "Start"),
+        ("$", "End"),
+        (r"\b", "WordBoundary"),
+        (r"\B", "NotWordBoundary"),
+        ("a*", "0 none greedy"),
+        ("a*?", "0 none lazy"),
+        ("a+", "1 none greedy"),
+        ("a??", "0 1 lazy"),
+        ("a{2}", "2 2 greedy"),
+        ("a{2,}", "2 none greedy"),
+        ("a{2,3}?", "2 3 lazy"),
+        ("a{99999999999}", "4294967294 4294967294 greedy"),
+    ]
+    let wrong: Vec<str> = []
+    for (text, want) in cases {
+        let source = std.bytes.of_str(text)
+        let got = ""
+        for piece in Pattern.parse(source, .Plain)?.pieces() {
+            match piece.data {
+                .Start => got = "Start",
+                .End => got = "End",
+                .WordBoundary => got = "WordBoundary",
+                .NotWordBoundary => got = "NotWordBoundary",
+                .Quantifier { min, max, is_lazy, .. } => {
+                    let most = if max is .Some(limit) { "${limit.to_u64()}" } else { "none" }
+                    got = "$min $most ${if is_lazy { "lazy" } else { "greedy" }}"
+                },
+                _ => (),
+            }
+        }
+        if got != want { wrong.push("$text: got $got, want $want") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "every character that needs a backslash may have one" {
+    for c in b"^$\\.*+?()[]{}|/" {
+        let pattern: [u8; 2] = ['\\', c]
+        assert values_of(pattern, .Unicode)? == "$c"
+        assert values_of(pattern, .Sets)? == "$c"
+    }
+    for c in b"&-!#%,:;<=>@`~" {
+        let class = "[\\${std.text.from_utf8_slice([c])?}]"
+        assert values_of(std.bytes.of_str(class), .Sets)? == "$c"
+    }
+    for c in b"&!#$%*+,.:;<=>?@^`~" {
+        let twice: [u8; 5] = ['[', 'a', c, c, ']']
+        assert (try Pattern.parse(twice, .Sets)).is_err()
+        assert (try Pattern.parse(twice, .Unicode)).is_ok()
+    }
+    assert values_of(std.bytes.of_str(r"\x41[a-]"), .Plain)? == "65 97 45"
+    assert refused_patterns([r"(?<=a)\k", r"(?<!a)\k"], .Plain) == ""
+}

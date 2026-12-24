@@ -1,0 +1,16 @@
+namespace lava
+
+// https://tc39.es/ecma262/#prod-LineTerminatorSequence
+priv fn line_break_len(source: [u8], at: u64) -> u64 {
+    if at >= source.len() { return 0 }
+    match source[at] {
+        '\n' => 1,
+        '\r' => if at + 1 < source.len() && source[at + 1] == '\n' { 2 } else { 1 },
+        0xE2 => if is_separator(source, at) { 3 } else { 0 },
+        _ => 0,
+    }
+}
+
+priv fn is_separator(source: [u8], at: u64) -> bool {
+    at + 2 < source.len() && source[at + 1] == 0x80 && source[at + 2] & 0xFE == 0xA8
+}

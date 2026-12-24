@@ -1,0 +1,16 @@
+569177652966bd528c319171c7dd22860dbf72bde116cbc4f644f1d02bb12e39 typescript.js https://cdn.jsdelivr.net/npm/typescript@6.0.3/lib/typescript.js
+f116f65dccf5ced7e36011b92caedc54b0c905294dd8e9b73aca1c8bb8f11a21 terser.js https://cdn.jsdelivr.net/npm/terser@5.51.4/dist/bundle.min.js
+ec670cc82d2aac81844bae49353d11bef1a8a21e727290a3bcc24a2928839496 react.js https://cdn.jsdelivr.net/npm/react@17.0.2/cjs/react.development.js
+39285d39d35cc2200d6f702a4ecdd72289ee905fdc47efee823b3b254221e25d three.module.js https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js
+9318e48c7f911287bc47fd7b4ec1ac189150ddd1000d281f079dc897a4eca8af d3.js https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.js
+f5465f55566bf544aad0a31c6135889ca1ed81eea8f53ec61c6cbe86926f07cf lodash.js https://cdn.jsdelivr.net/npm/lodash@4.18.1/lodash.js
+3f822571821f3a7dd8074ce06b864986bb7f39dc233ab29242c77143291570ce jquery.js https://cdn.jsdelivr.net/npm/jquery@4.1.0/dist/jquery.js
+222030f14de605fd811492608346c0c4dad86355358fc69025793234250bcaa7 vue.js https://cdn.jsdelivr.net/npm/vue@3.5.48/dist/vue.global.js
+f6b7e0de965d24a560efa784ef8a63706dea79fa551bee15a37acd015d995106 react-dom.js https://cdn.jsdelivr.net/npm/react-dom@19.3.1/cjs/react-dom-client.development.js
+1686b5c514590d9c702abdce0d37daba7efe73b65db99c3f6dab15f69b2e6b56 antd.js https://cdn.jsdelivr.net/npm/antd@6.7.4/dist/antd.js
+db4a25f802985241162f81902df03d3200a92f9d022cc69f7902f052bfda4361 standalone.js https://cdn.jsdelivr.net/npm/@babel/standalone@8.1.9/babel.js
+c81234d96e466452a24e4d550b3a6b2740584c0735718b9a59f75e43ff2ee04d echarts.js https://cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.js
+d6b1eba8496bdd0eed6fc8a685768fe01b2da4a0388b5fe7df558290bffcf32f lib.dom.d.ts https://cdn.jsdelivr.net/npm/typescript@6.0.3/lib/lib.dom.d.ts
+ae146e68e6a201befeb45683310d13fc5eaa8875146daf046203a49648286ab1 checker.ts https://raw.githubusercontent.com/yuku-toolchain/parser-benchmark-files/e25ab06730f743838b2c693d2126ea0162a661c6/checker.ts
+7b3e614cf314d29d0285b69079cc3e67986b75c56f57088c17f9bc01b3b96dbe App.tsx https://raw.githubusercontent.com/excalidraw/excalidraw/817d8c553c3389650f8b4503984a6d4a5d2f0c11/packages/excalidraw/components/App.tsx
+f3420ac3dbb9162dde719b1f9cfa878a1d93106fece59c69869f6a7b416abdb7 icons.tsx https://raw.githubusercontent.com/excalidraw/excalidraw/817d8c553c3389650f8b4503984a6d4a5d2f0c11/packages/excalidraw/components/icons.tsx

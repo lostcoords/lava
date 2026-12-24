@@ -1,0 +1,140 @@
+namespace lava
+
+priv const JSX: Options = Options { has_jsx: true }
+priv const TSX: Options = Options { goal: .Module, dialect: .TypeScript, has_jsx: true }
+
+test "a wrong element gives its error and where it is" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("<a>", 0, .UnclosedElement),
+        ("<a><b></a>", 8, .WrongClosingTag),
+        ("<a>b{c}", 0, .UnclosedElement),
+        ("<>", 0, .UnclosedElement),
+        ("<></a>", 4, .UnexpectedToken),
+        ("<a></>", 5, .WrongClosingTag),
+        ("<a.b></a.c>", 7, .WrongClosingTag),
+        ("<a.b></c.b>", 7, .WrongClosingTag),
+        ("<a:b></a>", 7, .WrongClosingTag),
+        ("<a:b></a:c>", 7, .WrongClosingTag),
+        ("<a></a.b>", 5, .WrongClosingTag),
+        ("<a-b></a>", 7, .WrongClosingTag),
+        ("<a>}</a>", 3, .InvalidCharacter),
+        ("<a>b > c</a>", 5, .InvalidCharacter),
+        ("<a b=c/>", 5, .UnexpectedToken),
+        ("<a b={}/>", 6, .UnexpectedToken),
+        ("<a {b}/>", 4, .UnexpectedToken),
+        ("<a b={...c}/>", 6, .UnexpectedToken),
+        ("<a b 'c'/>", 5, .UnexpectedToken),
+        ("<a b={c, d}/>", 7, .UnexpectedToken),
+        ("<a>{b, c}</a>", 5, .UnexpectedToken),
+        ("<a>{...}</a>", 7, .UnexpectedToken),
+        ("< /a>", 2, .UnexpectedToken),
+        ("<a>< /a>", 5, .UnexpectedToken),
+        ("<a/>.b", 4, .UnexpectedToken),
+        ("<a/>()", 4, .UnexpectedToken),
+        ("<a/>++", 4, .UnexpectedToken),
+        ("<a/> = b", 0, .InvalidTarget),
+        ("<\\u0061/>", 1, .UnexpectedToken),
+        ("<a \\u0061/>", 3, .UnexpectedToken),
+        ("<a \\u0061='b'/>", 3, .UnexpectedToken),
+        ("<a 1='b'/>", 3, .UnexpectedToken),
+        ("<a 'b'='c'/>", 3, .UnexpectedToken),
+        ("<a b='c/>", 5, .UnterminatedString),
+        ("<a 1/>", 3, .UnexpectedToken),
+        ("<a.b:c/>", 4, .UnexpectedToken),
+        ("<a:b.c/>", 4, .UnexpectedToken),
+        ("<A<B>/>", 2, .UnexpectedToken),
+        ("(<a/>, <T,>(b) => c)", 9, .UnexpectedToken),
+    ]
+    assert wrong_errors_with(cases, JSX) == ""
+}
+
+test "a comment may follow the `</`" {
+    let accepted: Vec<str> = ["<><//* a */>", "<a><//* b */a>", "<a></ /* b */ a>"]
+    let refused: Vec<str> = ["<></* a */>", "<a><// b\n/a>", "<a>< // b\n/a>"]
+    for source in accepted { assert error_with(source, JSX) is .None }
+    for source in refused { assert error_with(source, JSX) is .Some(_) }
+}
+
+test "without JSX a `<` starts no element" {
+    assert error_of("a = <b/>", .Script) is .Some(_)
+    assert error_of("a = <></>", .Script) is .Some(_)
+    assert error_with("a = <b></b>", Options { dialect: .TypeScript }) is .Some(_)
+}
+
+test "TypeScript with JSX has no assertions, and an arrow needs a comma or a bound" {
+    let refused: Vec<str> = ["a = <T>b", "a = <T>(b) => c", "a = <T extends>(b) => c"]
+    let accepted: Vec<str> = [
+        "a = <T,>(b) => c",
+        "a = <T extends U>(b) => c",
+        "a = <T>(b) =&gt; c</T>",
+        "a = <A<B>/>",
+        "a = <T\\u0061,>(b) => c",
+    ]
+    for source in refused { assert error_with(source, TSX) is .Some(_) }
+    for source in accepted { assert error_with(source, TSX) is .None }
+}
+
+// What each name of a tag, text and string in it is.
+priv fn jsx_leaves(source: str) -> str fails { Error } {
+    let leaves: Vec<str> = []
+    for node in parse(std.bytes.of_str(source), JSX)?.nodes() {
+        let text = source[node.start.to_u64()..node.end.to_u64()]
+        match node.data {
+            .Reference { .. } => leaves.push("variable $text"),
+            .This => leaves.push("this $text"),
+            .JsxName => leaves.push("name $text"),
+            .JsxText { has_entity } | .JsxString { has_entity } => leaves.push("$has_entity $text"),
+            _ => (),
+        }
+    }
+    std.text.join(leaves, ", ")
+}
+
+test "a tag name is a variable, `this` or only a name" {
+    assert jsx_leaves("<a/>, <z/>, <A/>, <Z/>, <_/>, <é/>")?
+        == "name a, name z, variable A, variable Z, variable _, variable é"
+    assert jsx_leaves("<this/>, <this-x/>, <A-b/>, <a.b/>")? == "this this, name this-x, name A-b, variable a"
+}
+
+test "text and strings of an element tell whether they have an entity" {
+    assert jsx_leaves("<a>b<c/>&lt;d</a>")? == "name a, false b, name c, true &lt;d, name a"
+    assert jsx_leaves("<a b='c' d='&amp;'/>")? == "name a, name b, false 'c', name d, true '&amp;'"
+}
+
+test "an attribute and the end of a tag are the same with and without space" {
+    for len in 0..70 {
+        for quote in ["'", "\""] {
+            for text in ["w".repeat(len), "${"w".repeat(len)}&w", "${"w".repeat(len)}é\n"] {
+                let joined = jsx_leaves("<p><a b=$quote$text$quote c d-e=$quote$quote/> <f/></p>")?
+                assert jsx_leaves("<p><a b = $quote$text$quote c d-e = $quote$quote / > <f / ></p>")? == joined
+                assert joined.contains("${text.contains("&")} $quote$text$quote")
+            }
+        }
+        assert error_with("<a b='${"w".repeat(len)}", JSX) is .Some(Error { at: 5, kind: .UnterminatedString })
+    }
+}
+
+test "an element in another one ends at its `>`" {
+    let ends: Vec<str> = []
+    for node in parse(std.bytes.of_str("<a><b/><c / ></a>"), JSX)?.nodes() {
+        if node.data is .JsxElement { .. } | .JsxOpening { .. } { ends.push("${node.start} ${node.end}") }
+    }
+    assert std.text.join(ends, ", ") == "0 3, 3 7, 3 7, 7 13, 7 13, 0 17"
+}
+
+priv const NESTED_JSX: [(str, str, str); 6] = [
+    ("<a>", "b", "</a>"),
+    ("<>", "", "</>"),
+    ("<a b=", "'c'", "/>"),
+    ("<a b={", "c", "}/>"),
+    ("<a>{", "b", "}</a>"),
+    ("<a {...", "b", "}/>"),
+]
+
+test "elements that are nested too deep give an error" {
+    for form in NESTED_JSX {
+        for options in [JSX, TSX] { assert is_too_deep(error_with("a = ${nested(form, 20_000)}", options)) }
+        assert error_with("a = ${nested(form, 500)}", JSX) is .None
+        assert error_with(std.text.repeat("a = ${nested(form, 2)};", 5000), JSX) is .None
+    }
+}

@@ -1,0 +1,391 @@
+namespace lava
+
+priv fn analyzed(source: str, options: Options, parameters: [str]) -> Semantics fails { Error } {
+    let bytes = std.bytes.of_str(source)
+    let tree = parse(bytes, options)?
+    analyze(tree, .Some(parameters))?
+}
+
+// What the reference after `/*r*/` refers to: the kind of its symbol, and whether its declaration is after `/*d*/`.
+priv fn meaning_of(source: str, options: Options) -> str {
+    let bytes = std.bytes.of_str(source)
+    let (tree, found) = try {
+        let tree = parse(bytes, options)?
+        let found = analyze(tree)?
+        (move tree, move found)
+    } catch { error => return shown(.Some(error)) }
+    let at = (source.find("/*r*/") ?? 0) + 5
+    for reference in found.references() {
+        if tree.node(reference.node).start != at { continue }
+        let .Some(id) = reference.symbol else { return if source.contains("/*d*/") { "none" } else { "" } }
+        let symbol = found.symbol(id)
+        let .Some(node) = symbol.declaration else { return "no declaration" }
+        let kind = symbol.kind.name()
+        let start = tree.node(node).start
+        let wanted = (source.find("/*d*/") ?? 0) + 5
+        return if start == wanted { kind } else { "$kind at $start" }
+    }
+    "no reference"
+}
+
+priv fn wrong_meanings(cases: [(str, str)], goal: Goal, dialect: Dialect = .JavaScript) -> str {
+    let wrong: Vec<str> = if cases.len() == 0 { ["no cases"] } else { [] }
+    for (source, want) in cases {
+        let got = meaning_of(source, Options { goal, dialect })
+        if got != want { wrong.push("$source: got $got, want $want") }
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "a reference finds the nearest declaration of its name" {
+    let cases: Vec<(str, str)> = [
+        ("/*r*/a", ""),
+        ("/*r*/a; var /*d*/a", "var"),
+        ("let /*d*/a; { /*r*/a }", "let"),
+        ("let a; { /*r*/a; let /*d*/a }", "let"),
+        ("{ let a } /*r*/a", ""),
+        ("{ var /*d*/a } /*r*/a", "var"),
+        ("const /*d*/a = () => /*r*/a", "const"),
+        ("function /*d*/a() { /*r*/a }", "function"),
+        ("function f(/*d*/a) { /*r*/a }", "parameter"),
+        ("let a; function f() { /*r*/a; var /*d*/a }", "var"),
+        ("(function /*d*/a() { /*r*/a })", "function_name"),
+        ("(function a() { }); /*r*/a", ""),
+        ("(function a(/*d*/a) { /*r*/a })", "parameter"),
+        ("(function a() { /*r*/a; let /*d*/a })", "let"),
+        ("class /*d*/a { b = /*r*/a }", "class_name"),
+        ("class /*d*/a { } /*r*/a", "class"),
+        ("(class /*d*/a extends /*r*/a { })", "class_name"),
+        ("(class a { }); /*r*/a", ""),
+        ("try { } catch (/*d*/a) { /*r*/a }", "catch_parameter"),
+        ("try { } catch (a) { } /*r*/a", ""),
+        ("try { } catch ([b, /*d*/a]) { var c; /*r*/a }", "catch_parameter"),
+        ("try { } catch (/*d*/a) { var a; /*r*/a }", "catch_parameter"),
+        ("try { } catch (a) { var /*d*/a } /*r*/a", "var"),
+        ("for (let /*d*/a of b) /*r*/a", "let"),
+        ("for (let /*d*/a of /*r*/a) ;", "let"),
+        ("for (let a; ;) ; /*r*/a", ""),
+        ("for (var /*d*/a in b) ; /*r*/a", "var"),
+        ("switch (/*r*/a) { case b: let a }", ""),
+        ("switch (b) { case /*r*/a: default: let /*d*/a }", "let"),
+        ("({ /*r*/a }); var /*d*/a", "var"),
+        ("({ a: /*r*/b } = c); let a, /*d*/b", "let"),
+        ("var { a: /*d*/b = /*r*/b } = c, a", "var"),
+        (r"var /*d*/a; /*r*/\u0061", "var"),
+        (r"var /*d*/\u{61}; /*r*/a", "var"),
+        (r"var /*d*/a; /*r*/\u0061 = 1", "var"),
+        ("a: /*r*/a", ""),
+        ("class A { static { var /*d*/a; { /*r*/a } } }", "var"),
+        ("class A { static { var a } b = /*r*/a }", ""),
+        ("let /*d*/é; { /*r*/é }", "let"),
+        ("let /*d*/aNameOfMoreThan16Bytes, aNameOfMoreThan16Bytez; { /*r*/aNameOfMoreThan16Bytes }", "let"),
+        ("if (b) { let a } else /*r*/a", ""),
+        ("{ const a = 1 } /*r*/a", ""),
+        ("{ using a = b } /*r*/a", ""),
+        ("let /*d*/a, b; function f() { /*r*/a; { let a, b } }", "let"),
+        ("{ let /*d*/x; /*r*/x } { let x; { let z } }", "let"),
+        ("function f() { return /*r*/arguments }", ""),
+    ]
+    assert wrong_meanings(cases, .Script) == ""
+    let modules: Vec<(str, str)> = [
+        ("import /*d*/a from 'b'; /*r*/a", "import"),
+        ("import { a as /*d*/b } from 'c'; /*r*/b", "import"),
+        ("import { a as b } from 'c'; /*r*/a", ""),
+        ("import * as /*d*/a from 'b'; () => /*r*/a", "import"),
+        ("export { /*r*/a as b }; let /*d*/a", "let"),
+        ("export default function /*d*/a() { } /*r*/a", "function"),
+        ("export class /*d*/a { } /*r*/a", "class"),
+        ("{ function a() { } } /*r*/a", ""),
+    ]
+    assert wrong_meanings(modules, .Module) == ""
+}
+
+// https://tc39.es/ecma262/#sec-functiondeclarationinstantiation, the note on parameter expressions.
+test "parameters with values do not see what the body declares" {
+    let cases: Vec<(str, str)> = [
+        ("function f(b = /*r*/a) { var a }", ""),
+        ("function f(b = () => /*r*/a) { let a }", ""),
+        ("function f(/*d*/a, b = () => /*r*/a) { var a }", "parameter"),
+        ("function f(a, b = 1) { var /*d*/a; /*r*/a }", "var"),
+        ("function f(/*d*/a, b = 1) { /*r*/a }", "parameter"),
+        ("function f(a) { var a; /*r*/a }", "parameter at 11"),
+        ("let a; (b = /*r*/a) => { var a }", "let at 4"),
+        ("(function /*d*/f(a = /*r*/f) { var f })", "function_name"),
+        ("try { } catch ({ a = /*r*/b }) { let b }", ""),
+    ]
+    assert wrong_meanings(cases, .Script) == ""
+}
+
+test "the last of several functions or parameters decides" {
+    let cases: Vec<(str, str)> = [
+        ("function a() { } function /*d*/a() { } /*r*/a", "function"),
+        ("var a; function /*d*/a() { } var a; /*r*/a", "function"),
+        ("var /*d*/a, a; /*r*/a", "var"),
+        ("function f(a, /*d*/a) { /*r*/a }", "parameter"),
+        ("function f(a) { /*r*/a; function /*d*/a() { } }", "function"),
+        ("{ function a() { } function /*d*/a() { } /*r*/a }", "function"),
+    ]
+    assert wrong_meanings(cases, .Script) == ""
+}
+
+// Whether the first function of a block in `source` is hoisted, to a symbol of another scope.
+priv fn is_hoisted(source: str) -> bool fails { Error } {
+    let bytes = std.bytes.of_str(source)
+    let tree = parse(bytes, Options {})?
+    let found = analyze(tree)?
+    for symbol in found.symbols() {
+        let in_block = found.scope(symbol.scope).kind == .Block && symbol.kind == .Function
+        if in_block && symbol.hoisted is .Some(id) {
+            // The name still leads to the function of the block.
+            let .Some(node) = symbol.declaration else { return false }
+            let .Some(own) = found.symbol_of(tree, node) else { return false }
+            return found.symbol(id).kind is .Var | .Function && own != id && found.symbol(own).scope == symbol.scope
+        }
+    }
+    false
+}
+
+// https://tc39.es/ecma262/#sec-block-level-function-declarations-web-legacy-compatibility-semantics
+// The cases are those of `annexB/language/function-code` of test262.
+test "a function of a block becomes a var too, unless that would be an error" {
+    let yes: Vec<str> = [
+        "{ function a() { } } a",
+        "function f() { { function a() { } } a }",
+        "switch (b) { case c: function a() { } }",
+        "if (b) function a() { }",
+        "if (b) c; else function a() { }",
+        "var a; { function a() { } }",
+        "function a() { } { function a() { } }",
+        "{ { function a() { } } }",
+        "{ b: function a() { } }",
+        "try { } catch (a) { { function a() { } } }",
+        "{ function a() { } function a() { } }",
+        "() => { { function arguments() { } } }",
+        "{ function a() { } } { let a }",
+        "(function a() { { function a() { } } })",
+        "function f(b = (a) => a) { { function a() { } } }",
+        "{ function arguments() { } }",
+    ]
+    let no: Vec<str> = [
+        "let a; { function a() { } }",
+        "{ let a; { function a() { } } }",
+        "for (let a; ;) { function a() { } }",
+        "for (let a of b) { function a() { } }",
+        "switch (b) { case c: let a; { function a() { } } }",
+        "try { } catch ({ a }) { { function a() { } } }",
+        "function f(a) { { function a() { } } }",
+        "function f(a = 1) { { function a() { } } }",
+        "function f({ b: [a] }) { { function a() { } } }",
+        "function f() { { function arguments() { } } }",
+        "'use strict'; { function a() { } }",
+        "{ async function a() { } }",
+        "{ function* a() { } }",
+        "class A { b() { { function a() { } } } }",
+        "function f(a) { function a() { } { function a() { } } }",
+        r"function f(\u0061 = 1) { { function a() { } } }",
+        "let a; if (b) function a() { }",
+    ]
+    let wrong: Vec<str> = []
+    for source in yes {
+        if !is_hoisted(source)? { wrong.push(source.clone()) }
+    }
+    for source in no {
+        if is_hoisted(source)? { wrong.push(source.clone()) }
+    }
+    assert std.text.join(wrong, "\n") == ""
+    let after: Vec<(str, str)> = [
+        ("{ function /*d*/a() { } } /*r*/a", "var"),
+        ("{ function /*d*/a() { } /*r*/a }", "function"),
+        ("'use strict'; { function a() { } } /*r*/a", ""),
+        ("let /*d*/a; { function a() { } } /*r*/a", "let"),
+        ("if (b) function a() { } else /*r*/a; let /*d*/a", "let"),
+    ]
+    assert wrong_meanings(after, .Script) == ""
+}
+
+// The kinds of the scopes from the program on, each with its parent. `!` is strict code, `?` has a direct eval.
+priv fn scopes_of(source: str) -> str fails { Error } {
+    let found = analyzed(source, Options {}, [])?
+    let texts: Vec<str> = []
+    for scope in found.scopes() {
+        let parent = if scope.parent is .Some(id) { "${id.index()}" } else { "" }
+        let strict = if scope.is_strict { "!" } else { "" }
+        let eval = if scope.has_direct_eval { "?" } else { "" }
+        texts.push("$parent${scope.kind.name()}$strict$eval")
+    }
+    std.text.join(texts, " ")
+}
+
+test "scopes have a kind, a parent and strict code" {
+    assert scopes_of("function f() { () => a }")? == "program 0function 1arrow"
+    assert scopes_of("{ let a; { let b } } { a }")? == "program 0block 1block"
+    assert scopes_of("function f() { 'use strict'; () => { } } () => { }")? == "program 0arrow 0function! 2arrow!"
+    assert scopes_of("'use strict'; { let a }")? == "program! 0block!"
+    assert scopes_of("class A { a = 1; b; static { } c() { } [d] = () => 1 }")?
+        == "program 0class! 1field! 2arrow! 1function! 1static_block! 1field!"
+    assert scopes_of("function f(a = 1) { }")? == "program 0function 1function_body"
+    assert scopes_of("(a = 1) => a")? == "program 0arrow"
+    assert scopes_of("try { } catch (a) { } try { let b } catch { let c }")?
+        == "program 0catch 1block 0block 0catch"
+    assert scopes_of("for (let a; ;) ; for (var a; ;) ; for (const a in b) { let c } for (a of b) ;")?
+        == "program 0block 1block 0block"
+    assert scopes_of("switch (a) { case b: let c } switch (a) { case b: c }")? == "program 0block"
+    assert scopes_of("if (a) function b() { }")? == "program 0block 1function"
+    assert scopes_of("class A { [() => 1] = 2 }")? == "program 0class! 1field! 1arrow!"
+}
+
+test "only a block with a declaration of its own has a scope" {
+    let with: Vec<str> = [
+        "{ let a; { } }",
+        "{ class a { } }",
+        "{ let a; b = () => { } }",
+        "{ let a; switch (b) { case c: } }",
+        "{ let a; class B { static { } } }",
+        "switch (a) { case b: let c; { } }",
+        "{ async function a() { } }",
+        "{ a: function b() { } }",
+    ]
+    let without: Vec<str> = [
+        "{ }",
+        "{ var a }",
+        "{ a = () => { let b } }",
+        "{ class_ = class { static { let a } } }",
+        "{ { } }",
+        "let a; { }",
+        "let a; { b }",
+        "let a; switch (b) { case c: }",
+        "for (a; ;) { }",
+        "switch (a) { case b: c = () => { let d } }",
+        "{ a = function () { } }",
+        "{ (class a { }) }",
+    ]
+    let wrong: Vec<str> = []
+    for source in with {
+        if !scopes_of(source)?.contains(" 0block") { wrong.push(source.clone()) }
+    }
+    for source in without {
+        if scopes_of(source)?.contains(" 0block") { wrong.push(source.clone()) }
+    }
+    // The scopes in the block do not reach out of it.
+    if scopes_of("{ { let a } }")? != "program 0block" { wrong.push("inner block") }
+    if scopes_of("{ switch (a) { case b: let c } }")? != "program 0block" { wrong.push("inner switch") }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "a scope knows whether eval is called in it" {
+    assert scopes_of("function f() { eval(a) } () => a")? == "program? 0arrow 0function?"
+    assert scopes_of("(() => eval)(a)")? == "program 0arrow"
+    let direct: Vec<str> = [
+        "eval()", "eval /* a */ (b)", "eval\n(a)", "( eval ) (a)", "(eval)(a)", "((eval))(a)", "eval(b(c), d)",
+        "eval(eval)", "eval(a).b", "new (eval(a))", "`$${eval(a)}`", r"\u0065val(a)", "let eval_; eval(a)",
+    ]
+    let other: Vec<str> = [
+        "eval", "eval?.(a)", "a(eval)", "a.eval(b)", "eval.call(a)", "(0, eval)(a)", "new eval(a)", "eval`a`",
+        "eval + b(a)", "a[eval](b)", "eval[a](b)", "({ eval: a() })", "eval = a()",
+    ]
+    let wrong: Vec<str> = []
+    for source in direct {
+        if !scopes_of(source)?.contains("program?") { wrong.push(source.clone()) }
+    }
+    for source in other {
+        if scopes_of(source)?.contains("?") { wrong.push(source.clone()) }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "a function body has the parameters of its caller" {
+    let parameters: Vec<str> = ["exports", "require", "unused"]
+    let source = "require(a); var exports; function require2() { exports }"
+    let found = analyzed(source, Options { goal: .FunctionBody }, parameters)?
+    let symbols = found.symbols_of(std.arena.Ordinal.of(0))
+    assert symbols.len() == 4
+    assert symbols[0].kind == .Parameter && symbols[0].declaration is .None && symbols[0].first_reference is .Some(_)
+    assert symbols[1].first_reference is .Some(_)
+    assert symbols[2].kind == .Parameter && symbols[2].first_reference is .None
+    assert symbols[3].kind == .Function
+}
+
+test "a node that opens no scope leads to none" {
+    let source = "try { } catch ([a]) { } try { } catch ({ b }) { var b2 } ({ c() { } }); if (d) function e() { }"
+    let bytes = std.bytes.of_str(source)
+    let tree = parse(bytes, Options {})?
+    let found = analyze(tree)?
+    for i in 0..tree.nodes().len() {
+        let id: NodeId = std.arena.Ordinal.of(i)
+        if found.scope_of(tree, id) is .Some(scope) { assert found.scope(scope).node == id }
+    }
+}
+
+test "a node leads to its scope, symbol or reference" {
+    let bytes = std.bytes.of_str("function f(a) { a }")
+    let tree = parse(bytes, Options {})?
+    let found = analyze(tree)?
+    let counts = [0u64; 3]
+    for i in 0..tree.nodes().len() {
+        let id: NodeId = std.arena.Ordinal.of(i)
+        if found.scope_of(tree, id) is .Some(scope) {
+            assert found.scope(scope).node == id
+            counts[0] += 1
+        }
+        if found.symbol_of(tree, id) is .Some(symbol) {
+            assert found.symbol(symbol).declaration == .Some(id)
+            counts[1] += 1
+        }
+        if found.reference_of(tree, id) is .Some(reference) {
+            assert found.reference(reference).node == id
+            assert found.symbol(found.reference(reference).symbol ?? std.arena.Ordinal.of(9)).kind == .Parameter
+            counts[2] += 1
+        }
+    }
+    assert counts[0] == 2 && counts[1] == 2 && counts[2] == 1
+    let symbols = found.symbols_of(std.arena.Ordinal.of(1))
+    assert symbols.len() == 1 && symbols[0].first_reference is .Some(_)
+}
+
+test "a symbol leads to its references in the order of the source" {
+    let bytes = std.bytes.of_str("a; { let a; a } function f() { b; a } var a, b, c; a")
+    let tree = parse(bytes, Options {})?
+    let found = analyze(tree)?
+    let lines: Vec<str> = []
+    for i in 0..found.symbols().len() {
+        let id: SymbolId = std.arena.Ordinal.of(i)
+        let starts = ["${tree.node(found.reference(one).node).start}" for one in found.references_of(id)]
+        lines.push("${std.text.from_utf8_slice(found.name_of(tree, id))?} ${std.text.join(starts, " ")}")
+    }
+    lines.sort()
+    assert std.text.join(lines, ",") == "a 0 34 51,a 12,b 31,c ,f "
+}
+
+test "a scope finds what it declares by name" {
+    let bytes = std.bytes.of_str(r"var \u0061; { let b; let c } function f(d) { }")
+    let tree = parse(bytes, Options {})?
+    let found = analyze(tree)?
+    let program: ScopeId = std.arena.Ordinal.of(0)
+    let .Some(a) = found.symbol_named(tree, program, b"a") else { assert false; return }
+    assert found.symbol(a).kind == .Var
+    let .Some(f) = found.symbol_named(tree, program, b"f") else { assert false; return }
+    assert found.symbol(f).kind == .Function
+    assert found.symbol_named(tree, program, b"b") is .None && found.symbol_named(tree, program, b"") is .None
+}
+
+test "the other declarations of a symbol are listed" {
+    let bytes = std.bytes.of_str("var a, b; var a; function a() { } var a; function f(c, c) { }")
+    let tree = parse(bytes, Options {})?
+    let found = analyze(tree)?
+    let starts = ["${tree.node(one.node).start}" for one in found.redeclarations()]
+    starts.sort()
+    assert std.text.join(starts, " ") == "14 38 4 52"
+    // The parameter of the caller has no node.
+    let given = analyzed("var a; function b() { }", Options { goal: .FunctionBody }, ["a", "b"])?
+    assert given.redeclarations().len() == 1
+}
+
+test "a symbol has its name, also when the caller gave it" {
+    let source = std.bytes.of_str("let b, \\u0063; d")
+    let tree = parse(source, Options { goal: .FunctionBody })?
+    let found = analyze(tree, .Some(["a", "d"]))?
+    let count = found.symbols().len()
+    let names = [std.text.from_utf8_lossy(found.name_of(tree, std.arena.Ordinal.of(i))) for i in 0..count]
+    names.sort()
+    assert names == ["a", "b", "c", "d"]
+}

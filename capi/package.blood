@@ -1,0 +1,7 @@
+/// The C and WebAssembly interface. Its own package, so that a Blood program that uses lava need not allow FFI.
+Package {
+    name: "lava.capi"
+    caps: []
+    deps: [Dep { name: "lava" }]
+    ffi: Ffi { symbols: ["lava_*"] }
+}

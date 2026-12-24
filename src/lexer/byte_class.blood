@@ -1,0 +1,75 @@
+namespace lava
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum ByteClass {
+    Unknown,
+    Space,
+    LineBreak,
+    NonAscii,
+    Slash,
+    HtmlComment,
+    Word,
+    Lone,
+    Operator,
+    Digit,
+    Dot,
+    Quote,
+    Backtick,
+    Hash,
+}
+
+priv const BYTE_CLASSES: [ByteClass; 256] = build_byte_classes()
+
+priv fn build_byte_classes() -> [ByteClass; 256] {
+    let classes = [ByteClass.Unknown; 256]
+    for c in 0x80..0x100 { classes[c] = .NonAscii }
+    for c in 0..0x80 {
+        if WORD_BYTES.contains(c.to_u8()) { classes[c] = .Word }
+        if std.text.is_ascii_digit(c.to_u8()) { classes[c] = .Digit }
+        if is_space(c.to_u32()) { classes[c] = .Space }
+        if line_break_len([c.to_u8()], 0) > 0 { classes[c] = .LineBreak }
+    }
+    classes['\\'] = .Word
+    for c in b"(){}[];,:~@>" { classes[c.to_u64()] = .Lone }
+    for c in b"=!+*%&|^?" { classes[c.to_u64()] = .Operator }
+    for c in b"<-" { classes[c.to_u64()] = .HtmlComment }
+    for c in b"\"'" { classes[c.to_u64()] = .Quote }
+    classes['/'] = .Slash
+    classes['.'] = .Dot
+    classes['`'] = .Backtick
+    classes['#'] = .Hash
+    classes
+}
+
+priv const LONE_KINDS: [Token.Kind; 128] = build_lone_kinds()
+
+priv fn build_lone_kinds() -> [Token.Kind; 128] {
+    let kinds = [Token.Kind.End; 128]
+    for kind in Token.Kind.values() {
+        let name = kind.name()
+        if name.len() == 1 { kinds[name.byte(0).to_u64()] = kind }
+    }
+    kinds
+}
+
+@inline(always)
+priv fn byte_class_at(source: [u8], at: u64) -> ByteClass requires at < source.len() {
+    BYTE_CLASSES[source[at].to_u64()]
+}
+
+priv fn word_end(source: [u8], from: u64) -> u64 requires from <= source.len() {
+    WORD_BYTES.find_first_not(source, from) ?? source.len()
+}
+
+@inline(always)
+priv fn space_end(source: [u8], from: u64) -> u64 requires from <= source.len() {
+    let at = from
+    while source.len() - at >= 8 {
+        let others = std.bytes.load_u64_le(source, at) ^ 0x2020202020202020
+        if others != 0 { return at + (others.trailing_zeros() >> 3) }
+        at += 8
+    }
+    while at < source.len() && source[at] == ' ' { at += 1 }
+    at
+}

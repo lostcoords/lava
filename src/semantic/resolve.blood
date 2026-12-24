@@ -1,0 +1,59 @@
+namespace lava
+
+// Gives each reference its symbol, when all symbols are known. Scopes and references are in the order of the walk, so
+// one pass over both meets each reference with the names that it sees.
+@inline(never)
+priv fn resolve(mut binder: Binder) {
+    let open: Vec<u32> = []
+    let hidden: Vec<Option<SymbolId>> = []
+    let at: u64 = 0
+    for id in 0..binder.scopes.len() {
+        let scope = binder.scopes[id]
+        let first = scope.first_reference.to_u64()
+        if scope.parent is .Some(parent) {
+            while open[open.len() - 1] != parent.index() { leave(mut binder, mut open, mut hidden, mut at) }
+        }
+        give_symbols(mut binder.references, mut binder.symbols, binder.names.all, at, first)
+        at = first
+        let i = scope.symbol_count.to_u64()
+        // From the last: the name of a function expression is hidden by all others.
+        while i > 0 {
+            i -= 1
+            let index = scope.first_symbol.to_u64() + i
+            let name = binder.symbols[index].name.raw.to_u64()
+            hidden.push(binder.names.all[name].current)
+            binder.names.all[name].current = .Some(std.arena.Ordinal.of(index))
+        }
+        open.push(id.to_u32())
+    }
+    while open.len() > 0 { leave(mut binder, mut open, mut hidden, mut at) }
+}
+
+// In a large program `@inline` is not enough. Without it this pass took 9% more instructions.
+@inline(always)
+priv fn leave(mut binder: Binder, mut open: Vec<u32>, mut hidden: Vec<Option<SymbolId>>, mut at: u64) {
+    let scope = binder.scopes[open[open.len() - 1].to_u64()]
+    let end = scope.end_reference.to_u64()
+    give_symbols(mut binder.references, mut binder.symbols, binder.names.all, at, end)
+    at = end
+    let count = scope.symbol_count.to_u64()
+    for i in 0..count {
+        let name = binder.symbols[scope.first_symbol.to_u64() + i].name.raw.to_u64()
+        binder.names.all[name].current = hidden[hidden.len() - 1 - i]
+    }
+    hidden.truncate(hidden.len() - count)
+    open.truncate(open.len() - 1)
+}
+
+@inline(always)
+priv fn give_symbols(mut references: Vec<Reference>, mut symbols: Vec<Symbol>, names: Vec<Name>, from: u64, to: u64) {
+    for i in from..to {
+        let symbol = names[references[i].name.raw.to_u64()].current
+        references[i].symbol = symbol
+        // In front of those that come later in the source.
+        if symbol is .Some(id) {
+            references[i].next = symbols[id.index()].first_reference
+            symbols[id.index()].first_reference = .Some(std.arena.Ordinal.of(i))
+        }
+    }
+}

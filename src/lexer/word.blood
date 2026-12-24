@@ -1,0 +1,58 @@
+namespace lava
+
+// https://tc39.es/ecma262/#prod-IdentifierName
+@inline(always)
+priv fn scan_word(source: [u8], at: u64) -> Scanned fails { Error } {
+    let end = word_end(source, at)
+    let next = byte_at(source, end)
+    if next >= 0x80 || next == '\\' { return scan_rare_word(source, at, end)? }
+    Scanned { end: end.to_u32(), kind: kind_of_word(source[at..end]) }
+}
+
+@cold
+priv fn scan_rare_word(source: [u8], start: u64, from: u64) -> Scanned fails { Error } {
+    let plain = std.bytes.Bytes.new()
+    plain.push_bytes(source[start..from])
+    let (end, needs_decoding) = push_rare_word(source, start, from, mut plain)?
+    let kind = kind_of_word(plain.view_of())
+    Scanned { end: end.to_u32(), kind: if needs_decoding { escaped_kind(kind) } else { kind }, needs_decoding }
+}
+
+// The word without its escapes, for names that a rule asks for.
+priv fn plain_word(source: [u8], start: u64) -> std.bytes.Bytes fails { Error } {
+    let plain = std.bytes.Bytes.new()
+    let _ = push_rare_word(source, start, start, mut plain)?
+    plain
+}
+
+priv fn push_rare_word(source: [u8], start: u64, from: u64, mut plain: std.bytes.Bytes) -> (u64, bool) fails { Error } {
+    let needs_decoding = false
+    let at = from
+    while at < source.len() {
+        let is_escape = source[at] == '\\'
+        let (c, len) = if is_escape {
+            let .Some(escape) = unicode_escape(source, at + 1) else { fail error_at(.InvalidEscape, at) }
+            (escape.value, escape.len + 1)
+        } else {
+            let decoded = char_at(source, at)
+            let c: u32 = decoded.c
+            (c, decoded.len)
+        }
+        if !(if at == start { is_id_start(c) } else { is_id_part(c) }) {
+            if is_escape { fail error_at(.InvalidEscape, at) }
+            break
+        }
+        needs_decoding = needs_decoding || is_escape
+        let _ = plain.push_scalar(c)
+        at += len
+    }
+    if at == start { fail error_at(.InvalidCharacter, at) }
+    (at, needs_decoding)
+}
+
+// https://tc39.es/ecma262/#prod-PrivateIdentifier
+priv fn scan_private_name(source: [u8], at: u64) -> Scanned fails { Error } {
+    let is_name = byte_at(source, at + 1) == '\\' || (at + 1 < source.len() && is_id_start(char_at(source, at + 1).c))
+    if !is_name { fail error_at(.InvalidCharacter, at) }
+    Scanned { kind: .PrivateName, ..scan_word(source, at + 1)? }
+}

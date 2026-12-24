@@ -1,0 +1,32 @@
+namespace lava
+
+priv const NO_MODIFIERS: TypeModifiers = TypeModifiers {}
+
+@inline
+priv fn is_type_modifier(kind: Token.Kind) -> bool {
+    kind is .Public | .Protected | .Private | .Readonly | .Override | .Abstract | .Declare
+}
+
+// The order is that of `checkGrammarModifiers` in the checker of TypeScript.
+priv fn add_modifier(mut modifiers: TypeModifiers, word: Token) fails { Error } {
+    let is_wrong = match word.kind {
+        .Public | .Protected | .Private => modifiers.accessibility != .None
+            || modifiers.is_override
+            || modifiers.is_readonly
+            || modifiers.is_abstract,
+        .Readonly => modifiers.is_readonly,
+        .Override => modifiers.is_override || modifiers.is_readonly || modifiers.is_declare,
+        .Abstract => modifiers.is_abstract || modifiers.is_override || modifiers.accessibility == .Private,
+        _ => modifiers.is_declare || modifiers.is_override,
+    }
+    if is_wrong { fail Error { at: word.start, kind: .ModifierOutOfPlace } }
+    match word.kind {
+        .Public => modifiers.accessibility = .Public,
+        .Protected => modifiers.accessibility = .Protected,
+        .Private => modifiers.accessibility = .Private,
+        .Readonly => modifiers.is_readonly = true,
+        .Override => modifiers.is_override = true,
+        .Abstract => modifiers.is_abstract = true,
+        _ => modifiers.is_declare = true,
+    }
+}

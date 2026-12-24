@@ -1,0 +1,90 @@
+namespace lava.tokens
+
+@derive(Copy, Eq, Show)
+priv enum Step { Next, JsxText, JsxValue, JsxName }
+
+@derive(Copy, Eq, Show)
+priv struct Expected {
+    start: u64,
+    end: u64,
+    kind: lava.Token.Kind,
+    after_line_break: bool,
+    step: Step,
+}
+
+priv fn expected_of(line: str) -> Expected fails { std.NotFound, std.Malformed, std.Overflow } {
+    let parts = line.split(" ")
+    let kind = lava.Token.Kind.from_name(parts[2]) ?? fail std.NotFound {}
+    Expected {
+        start: std.num.parse_u64(parts[0])?,
+        end: std.num.parse_u64(parts[1])?,
+        kind,
+        after_line_break: parts[3] == "1",
+        step: match parts[4] {
+            "text" => .JsxText,
+            "value" => .JsxValue,
+            "name" => .JsxName,
+            _ => .Next,
+        },
+    }
+}
+
+priv fn rescan(mut lexer: lava.Lexer, token: lava.Token, to: lava.Token.Kind) -> lava.Token fails { lava.Error } {
+    match to {
+        .RegExpLiteral => lexer.rescan_regexp(token)?,
+        .TemplateMiddle | .TemplateTail => lexer.rescan_template(token)?,
+        _ => token,
+    }
+}
+
+priv fn step(mut lexer: lava.Lexer, want: Expected) -> lava.Token fails { lava.Error } {
+    match want.step {
+        .JsxText => lexer.next_jsx_text()?,
+        .JsxValue => lexer.next_jsx_value()?,
+        .JsxName => {
+            let token = lexer.next()?
+            lexer.rescan_jsx_name(token)
+        },
+        .Next => {
+            let token = lexer.next()?
+            rescan(mut lexer, token, want.kind)?
+        },
+    }
+}
+
+priv fn first_difference(source: [u8], expected: [Expected]) -> Option<str> {
+    let lexer = lava.Lexer.new(source, .Script)
+    for want in expected {
+        let token = try { step(mut lexer, want)? } catch {
+            lava.Error { at, kind } => return .Some("at $at: $kind, expected $want"),
+        }
+        let got = Expected {
+            start: token.start.to_u64(),
+            end: token.end.to_u64(),
+            kind: if token.kind is .Eval | .Arguments { .Identifier } else { token.kind },
+            after_line_break: if want.step is .JsxValue { want.after_line_break } else { token.after_line_break },
+            step: want.step,
+        }
+        if got != want { return .Some("got $got, expected $want") }
+    }
+    .None
+}
+
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.NotFound, std.Malformed, std.Overflow }
+{
+    let failed = false
+    for line in std.sys.Fs.read_text("target/tokens/list.txt")?.lines() {
+        let paths = line.split(" ")
+        let source = std.sys.Fs.read(paths[0])?
+        let expected = [expected_of(e)? for e in std.sys.Fs.read_text(paths[1])?.lines()]
+        if first_difference(source, expected) is .Some(difference) {
+            failed = true
+            std.sys.Stdio.write_out("WRONG ${paths[0]}: $difference\n")?
+        } else {
+            std.sys.Stdio.write_out("same ${paths[0]}: ${expected.len()} tokens\n")?
+        }
+    }
+    if failed { 1 } else { 0 }
+}

@@ -1,0 +1,25 @@
+namespace lava
+
+// https://tc39.es/ecma262/#prod-IdentifierStartChar
+priv fn is_id_start(c: u32) -> bool {
+    c == '$' || c == '_' || in_id_table(ID_START, c)
+}
+
+// https://tc39.es/ecma262/#prod-IdentifierPartChar
+priv fn is_id_part(c: u32) -> bool { c == '$' || in_id_table(ID_PART, c) }
+
+priv fn in_id_table(blocks: [u8], c: u32) -> bool {
+    let at = c.to_u64()
+    let leaf = ID_LEAVES[blocks[at >> 9].to_u64() * 8 + ((at >> 6) & 7)]
+    (leaf >> (at & 63)) & 1 == 1
+}
+
+priv const WORD_BYTES: std.bytes.ByteSet = build_word_bytes()
+
+priv fn build_word_bytes() -> std.bytes.ByteSet {
+    let bitmap = [0u64; 4]
+    for c in 0..128 {
+        if is_id_part(c.to_u32()) { bitmap[c / 64] |= 1 << (c % 64) }
+    }
+    std.bytes.ByteSet.from_bitmap(bitmap)
+}

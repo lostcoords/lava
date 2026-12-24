@@ -1,0 +1,105 @@
+namespace lava.patterns
+
+priv struct Shown {
+    source: str,
+    pattern: lava.Pattern,
+}
+
+priv fn joined(of: Shown, list: lava.ListId) -> str fails { lava.Error } {
+    let parts = [shown(of, id)? for id in of.pattern.list(list)]
+    std.text.join(parts, " ")
+}
+
+priv fn modifiers(set: lava.Modifiers) -> str {
+    "${set.ignore_case},${set.multiline},${set.dot_all}"
+}
+
+priv fn shown(of: Shown, id: lava.PieceId) -> str fails { lava.Error } {
+    match of.pattern.piece(id).data {
+        .Disjunction { alternatives } => "(${joined(of, alternatives)?})",
+        .Alternative { terms } => "[${joined(of, terms)?}]",
+        .Quantifier { atom, min, max, is_lazy } => {
+            let most = if max is .Some(limit) { "${limit.to_u64()}" } else { "" }
+            "Repeat:$min:$most:$is_lazy(${shown(of, atom)?})"
+        },
+        .Start => "Start",
+        .End => "End",
+        .WordBoundary => "WordBoundary",
+        .NotWordBoundary => "NotWordBoundary",
+        .Look { body, kind } => "${lava.trees.camel(kind.name())}${shown(of, body)?}",
+        .Character { value } => "$value",
+        .Dot => "Dot",
+        .ClassEscape { kind } => lava.trees.camel(kind.name()),
+        .Property { is_negative, has_strings, .. } => {
+            let piece = of.pattern.piece(id)
+            let text = of.source[piece.start.to_u64() + 3..piece.end.to_u64() - 1]
+            "Property:$text:$is_negative:$has_strings"
+        },
+        .Class { items, operation, is_negative, has_strings } =>
+            "Class:${lava.trees.camel(operation.name())}:$is_negative:$has_strings(${joined(of, items)?})",
+        .Range { first, last } => "$first-$last",
+        .Strings { strings } => "Strings(${joined(of, strings)?})",
+        .String { characters } => "[${joined(of, characters)?}]",
+        .Group { body, name, .. } => {
+            let text = if name is .Some(at) { lava.Pattern.group_name(of.source, at)? } else { "" }
+            "Group:$text${shown(of, body)?}"
+        },
+        .PlainGroup { body, added, removed } => "Plain:${modifiers(added)}:${modifiers(removed)}${shown(of, body)?}",
+        .Reference { index } => "Reference:$index",
+        .NamedReference { name } => "Reference:${lava.Pattern.group_name(of.source, name)?}",
+    }
+}
+
+priv fn tree_of(source: str, mode: lava.Pattern.Mode) -> Option<str> {
+    let bytes = std.bytes.of_str(source)
+    try {
+        let pattern = lava.Pattern.parse(bytes, mode)?
+        let root: lava.PieceId = std.arena.Ordinal.of(pattern.pieces().len() - 1)
+        .Some(shown(Shown { source: source.clone(), pattern }, root)?)
+    } catch { lava.Error { .. } => .None }
+}
+
+priv fn mode_of(flag: str) -> lava.Pattern.Mode {
+    match flag {
+        "u" => .Unicode,
+        "v" => .Sets,
+        _ => .Plain,
+    }
+}
+
+// The random patterns that Node judges in another way.
+priv fn wrong_verdicts(cases: [str]) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for case in cases {
+        let parts = case.split("\u{1f}")
+        let is_accepted = tree_of(parts[2], mode_of(parts[0])).is_some()
+        if is_accepted != (parts[1] == "accept") {
+            wrong.push("/${parts[2]}/${parts[0]}: Node says ${parts[1]}")
+        }
+    }
+    wrong
+}
+
+// Each line is a flag, a pattern and its tree, with tabs between them.
+priv fn wrong_trees(lines: [str]) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for line in lines {
+        let parts = line.split("\t")
+        let tree = tree_of(parts[1], mode_of(parts[0])) ?? "refused"
+        if tree != parts[2] { wrong.push("/${parts[1]}/${parts[0]}: got $tree, want ${parts[2]}") }
+    }
+    wrong
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let cases = std.sys.Fs.read_text("target/patterns/cases.txt")?.split("\u{1e}")
+    let trees = std.sys.Fs.read_text("tests/patterns/trees.txt")?.lines()
+    let (verdicts, shapes) = (wrong_verdicts(cases), wrong_trees(trees))
+    for wrong in [verdicts.view_of(), shapes.view_of()] {
+        for line in wrong[..std.num.min(wrong.len(), 20)] { std.sys.Stdio.write_out("WRONG $line\n")? }
+    }
+    std.sys.Stdio.write_out("${cases.len()} patterns, ${verdicts.len()} wrong\n")?
+    std.sys.Stdio.write_out("${trees.len()} trees, ${shapes.len()} wrong\n")?
+    let is_complete = cases.len() >= 100_000 && trees.len() >= 2000
+    if verdicts.len() + shapes.len() > 0 || !is_complete { 1 } else { 0 }
+}

@@ -1,0 +1,14 @@
+namespace lava
+
+test "a location counts ECMA-262 line breaks and Unicode scalars" {
+    let bytes = std.bytes.of_str("é\r\nx\u{2028}y")
+    assert Location.at(bytes, 0) == Location { line: 1, column: 1 }
+    assert Location.at(bytes, 2) == Location { line: 1, column: 2 }
+    assert Location.at(bytes, 4) == Location { line: 2, column: 1 }
+    assert Location.at(bytes, 5) == Location { line: 2, column: 2 }
+    assert Location.at(bytes, 8) == Location { line: 3, column: 1 }
+    assert Location.at(bytes, 9) == Location { line: 3, column: 2 }
+    // Past the end it is the end.
+    assert Location.at(bytes, 99) == Location { line: 3, column: 2 }
+    assert Error { at: 8, kind: .UnexpectedToken }.location(bytes) == Location { line: 3, column: 1 }
+}

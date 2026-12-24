@@ -1,0 +1,397 @@
+namespace lava
+
+// The grammar is that of the parser of TypeScript 6.0.3, from `parseType` on:
+// https://github.com/microsoft/TypeScript/blob/v6.0.3/src/compiler/parser.ts
+
+// What binds tighter comes later. A type may be one of more than one part from `least` on.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum TypePower { Conditional, Union, Intersection, Postfix }
+
+@inline
+priv fn parse_type(mut parser: Parser) -> NodeId fails { Error } {
+    parse_type_from(mut parser, .Conditional)?
+}
+
+// One loop for all levels: with a function for each, a name alone went through five of them.
+priv fn parse_type_from(mut parser: Parser, least: TypePower) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let word = parser.token
+    let is_name = word.kind == .Identifier
+    let is_word = is_name || is_keyword_type(word.kind)
+    if is_word {
+        advance(mut parser)?
+        // Most types are one word.
+        if parser.token.kind is .Semicolon | .Comma | .RightParen | .RightBrace {
+            let has_escape = word.needs_decoding
+            let data: Node.Data = if is_name { .TypeName { has_escape } } else { .KeywordType { keyword: word.kind } }
+            return push_node(mut parser.tree, start, word.end, data)
+        }
+    }
+    descend(mut parser)?
+    let type = if is_name {
+        end_named_type(mut parser, word)?
+    } else if is_word {
+        end_keyword_type(mut parser, word)?
+    } else {
+        if least is .Conditional && starts_function_type(mut parser)? {
+            let function = parse_function_type(mut parser)?
+            ascend(mut parser)
+            return function
+        }
+        parse_other_type(mut parser, least)?
+    }
+    loop {
+        match parser.token.kind {
+            .LeftBracket if !parser.token.after_line_break => type = parse_brackets_after(mut parser, start, type)?,
+            .Ampersand if !(least is .Postfix) => {
+                let types = parse_type_list(mut parser, type, .Ampersand)?
+                type = finish(mut parser, start, .IntersectionType { types })
+            },
+            .Bar if least is .Conditional | .Union => {
+                let types = parse_type_list(mut parser, type, .Bar)?
+                type = finish(mut parser, start, .UnionType { types })
+            },
+            .Extends if least is .Conditional && !parser.refuses_conditional && !parser.token.after_line_break => {
+                type = parse_conditional_type(mut parser, start, type)?
+                break
+            },
+            _ => break,
+        }
+    }
+    ascend(mut parser)
+    type
+}
+
+@inline(always)
+priv fn is_keyword_type(kind: Token.Kind) -> bool {
+    kind is .Any | .Unknown | .Number | .Bigint | .Boolean | .String | .Symbol | .Object | .Never | .Undefined | .Void
+}
+
+@inline(always)
+priv fn end_keyword_type(mut parser: Parser, word: Token) -> NodeId fails { Error } {
+    if parser.token.kind == .Dot && word.kind != .Void { return end_named_type(mut parser, word)? }
+    push_node(mut parser.tree, word.start, word.end, .KeywordType { keyword: word.kind })
+}
+
+// The types between `mark`, which is here. `first` stands before it.
+priv fn parse_type_list(mut parser: Parser, first: NodeId, mark: Token.Kind) -> ListId fails { Error } {
+    let from = parser.pending.len()
+    parser.pending.push(first)
+    let least: TypePower = if mark == .Bar { .Intersection } else { .Postfix }
+    while parser.token.kind == mark {
+        advance(mut parser)?
+        let next = parse_type_from(mut parser, least)?
+        parser.pending.push(next)
+    }
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+// `| A` and `& A`: a mark may stand before the first type too, and then it is a list of at least one.
+priv fn parse_marked_list(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let mark = parser.token.kind
+    advance(mut parser)?
+    let first = parse_type_from(mut parser, if mark == .Bar { .Intersection } else { .Postfix })?
+    let types = parse_type_list(mut parser, first, mark)?
+    finish(mut parser, start, if mark == .Bar { .UnionType { types } } else { .IntersectionType { types } })
+}
+
+priv fn parse_brackets_after(mut parser: Parser, start: u32, type: NodeId) -> NodeId fails { Error } {
+    if parser.tree.node(type).data is .InferType { .. } { fail unexpected(parser) }
+    step(mut parser)?
+    if parser.token.kind == .RightBracket {
+        step(mut parser)?
+        return finish(mut parser, start, .ArrayType { element: type })
+    }
+    let index = parse_item_type(mut parser)?
+    expect(mut parser, .RightBracket)?
+    finish(mut parser, start, .IndexedType { object: type, index })
+}
+
+// Inside brackets of any kind an `extends` is free again.
+priv fn parse_inner_type(mut parser: Parser) -> NodeId fails { Error } {
+    let refuses = parser.refuses_conditional
+    parser.refuses_conditional = false
+    let type = parse_type(mut parser)?
+    parser.refuses_conditional = refuses
+    type
+}
+
+// In a list, where a reserved word is no name: `as const` is right, and `a<const>` is not.
+priv fn parse_item_type(mut parser: Parser) -> NodeId fails { Error } {
+    refuse_reserved_type(parser)?
+    parse_inner_type(mut parser)?
+}
+
+priv fn refuse_reserved_type(parser: Parser) fails { Error } {
+    let kind = parser.token.kind
+    let starts_type = kind is .Void | .Null | .This | .Typeof | .New | .True | .False | .Import | .Function
+    if is_reserved(kind) && !starts_type { fail unexpected(parser) }
+}
+
+priv fn parse_conditional_type(mut parser: Parser, start: u32, type: NodeId) -> NodeId fails { Error } {
+    step(mut parser)?
+    parser.refuses_conditional = true
+    let parent = parse_type(mut parser)?
+    parser.refuses_conditional = false
+    let condition = finish(mut parser, start, .TypeExtends { type, parent })
+    expect(mut parser, .Question)?
+    refuse_reserved_type(parser)?
+    let consequent = parse_type(mut parser)?
+    expect(mut parser, .Colon)?
+    let alternate = parse_type(mut parser)?
+    finish(mut parser, start, .ConditionalType { condition, consequent, alternate })
+}
+
+priv fn parse_operator_type(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    step(mut parser)?
+    let type = parse_type_from(mut parser, .Postfix)?
+    finish(mut parser, word.start, .TypeOperator { type, operator: word.kind })
+}
+
+priv fn parse_infer_type(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    let first = parser.token.start
+    let name = parse_type_binding(mut parser)?
+    let constraint = parse_infer_constraint(mut parser)?
+    let parameter = finish(mut parser, first, .TypeParameter { name, constraint, default: .None })
+    finish(mut parser, start, .InferType { parameter })
+}
+
+// In `infer A extends B ? C : D` the `extends` belongs to the conditional type, unless that can not be one.
+priv fn parse_infer_constraint(mut parser: Parser) -> Option<NodeId> fails { Error } {
+    if parser.token.kind != .Extends { return .None }
+    let at = parser.token.start
+    if parser.refuses_conditional {
+        step(mut parser)?
+        return .Some(parse_type(mut parser)?)
+    }
+    if was_wrong(parser, at) { return .None }
+    let before = checkpoint(parser)
+    let constraint = try {
+        step(mut parser)?
+        parser.refuses_conditional = true
+        parse_type(mut parser)?
+    } catch {
+        Error { .. } => {
+            note_wrong(mut parser, at)
+            rewind(mut parser, before)
+            return .None
+        },
+    }
+    parser.refuses_conditional = false
+    if parser.token.kind != .Question { return .Some(constraint) }
+    note_wrong(mut parser, at)
+    rewind(mut parser, before)
+    .None
+}
+
+priv fn parse_other_type(mut parser: Parser, least: TypePower) -> NodeId fails { Error } {
+    let word = parser.token
+    match word.kind {
+        .Keyof | .Unique | .Readonly => parse_operator_type(mut parser)?,
+        .Infer => parse_infer_type(mut parser)?,
+        .Bar if least is .Conditional | .Union => parse_marked_list(mut parser)?,
+        .Ampersand if !(least is .Postfix) => parse_marked_list(mut parser)?,
+        .This => leaf(mut parser, .This)?,
+        .StringLiteral => parse_string(mut parser)?,
+        .NumberLiteral => parse_number(mut parser)?,
+        .BigIntLiteral => leaf(mut parser, .BigInt)?,
+        .Null => leaf(mut parser, .Null)?,
+        .True => leaf(mut parser, .True)?,
+        .False => leaf(mut parser, .False)?,
+        .Minus => parse_negative_type(mut parser)?,
+        .LeftBrace => parse_brace_type(mut parser)?,
+        .LeftBracket => parse_tuple_type(mut parser)?,
+        .LeftParen => {
+            step(mut parser)?
+            let type = parse_inner_type(mut parser)?
+            expect(mut parser, .RightParen)?
+            finish(mut parser, word.start, .ParenthesizedType { type })
+        },
+        .Typeof => parse_type_query(mut parser)?,
+        .Import => {
+            let name = parse_import_type(mut parser)?
+            end_type_reference(mut parser, word.start, name)?
+        },
+        .TemplateLiteral | .TemplateHead => parse_template(mut parser, .Type)?,
+        // The name of a type may be any word, as in `as const`. Only in JSDoc `function` starts a type.
+        .Function => leaf(mut parser, .TypeName { has_escape: false })?,
+        k if is_name(k) => parse_named_type(mut parser)?,
+        _ => missing(mut parser)?,
+    }
+}
+
+priv fn parse_negative_type(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    let argument = match parser.token.kind {
+        .NumberLiteral => parse_number(mut parser)?,
+        .BigIntLiteral => leaf(mut parser, .BigInt)?,
+        _ => fail unexpected(parser),
+    }
+    finish(mut parser, start, .Unary { argument, operator: .Minus })
+}
+
+priv fn parse_named_type(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    step(mut parser)?
+    end_named_type(mut parser, word)?
+}
+
+@inline
+priv fn end_named_type(mut parser: Parser, word: Token) -> NodeId fails { Error } {
+    let name = push_node(mut parser.tree, word.start, word.end, .TypeName { has_escape: word.needs_decoding })
+    if !(parser.token.kind is .Dot | .Less | .ShiftLeft) { return name }
+    end_type_reference(mut parser, word.start, name)?
+}
+
+// The names and the types after the first name.
+priv fn end_type_reference(mut parser: Parser, start: u32, first: NodeId) -> NodeId fails { Error } {
+    let name = parse_qualified_name(mut parser, start, first)?
+    if !at_type_arguments(parser) { return name }
+    let arguments = parse_type_arguments(mut parser)?
+    finish(mut parser, start, .TypeReference { name, arguments })
+}
+
+priv fn parse_qualified_name(mut parser: Parser, start: u32, first: NodeId) -> NodeId fails { Error } {
+    let left = first
+    while parser.token.kind == .Dot {
+        next_into(mut parser.lexer, mut parser.token, .Names)?
+        if !is_name(parser.token.kind) { fail unexpected(parser) }
+        let right = leaf(mut parser, .Name { has_escape: parser.token.needs_decoding })?
+        left = finish(mut parser, start, .QualifiedName { left, right })
+    }
+    left
+}
+
+@inline
+priv fn at_type_arguments(parser: Parser) -> bool {
+    parser.token.kind is .Less | .ShiftLeft && !parser.token.after_line_break
+}
+
+// At `<`, or at `<<` when a generic function comes first.
+priv fn open_angle(mut parser: Parser) fails { Error } {
+    if parser.token.kind == .ShiftLeft { parser.token = split_shift(parser.token) } else { step(mut parser)? }
+}
+
+priv fn parse_type_arguments(mut parser: Parser) -> ListId fails { Error } {
+    let from = parser.pending.len()
+    parser.guesses.open_angles.push(parser.token.start)
+    open_angle(mut parser)?
+    loop {
+        let type = parse_item_type(mut parser)?
+        parser.pending.push(type)
+        if parser.token.kind != .Comma { break }
+        step(mut parser)?
+    }
+    expect(mut parser, .Greater)?
+    parser.guesses.open_angles.truncate(parser.guesses.open_angles.len() - 1)
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+priv fn parse_type_query(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    let word = parser.token
+    let first = if word.kind == .Import {
+        parse_import_type(mut parser)?
+    } else {
+        if !is_name(word.kind) { fail unexpected(parser) }
+        leaf(mut parser, value_name(word))?
+    }
+    let name = parse_qualified_name(mut parser, word.start, first)?
+    let arguments = if at_type_arguments(parser) {
+        parse_type_arguments(mut parser)?
+    } else {
+        push_run(mut parser.tree, [])
+    }
+    finish(mut parser, start, .TypeQuery { name, arguments })
+}
+
+// `import("a", { with: { "b": "c" } })`, without the names after it.
+priv fn parse_import_type(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    expect(mut parser, .LeftParen)?
+    if parser.token.kind != .StringLiteral { fail expected(parser, .StringLiteral) }
+    let source = parse_string(mut parser)?
+    let from = parser.pending.len()
+    if eat(mut parser, .Comma)? {
+        expect(mut parser, .LeftBrace)?
+        // The older word, which TypeScript still takes in a type.
+        if !eat(mut parser, .Assert)? { expect(mut parser, .With)? }
+        expect(mut parser, .Colon)?
+        parse_attribute_list(mut parser)?
+        let _ = eat(mut parser, .Comma)?
+        expect(mut parser, .RightBrace)?
+    }
+    expect(mut parser, .RightParen)?
+    let attributes = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .ImportType { source, attributes })
+}
+
+priv fn parse_tuple_type(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    step(mut parser)?
+    let has_optional = false
+    while parser.token.kind != .RightBracket {
+        let at = parser.token.start
+        let element = parse_tuple_element(mut parser)?
+        match parser.tree.node(element).data {
+            .OptionalType { .. } | .TupleMember { is_optional: true, .. } => has_optional = true,
+            .RestType { .. } => (),
+            _ => if has_optional { fail Error { at, kind: .RequiredAfterOptional } },
+        }
+        parser.pending.push(element)
+        if parser.token.kind != .RightBracket { expect(mut parser, .Comma)? }
+    }
+    step(mut parser)?
+    let elements = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .TupleType { elements })
+}
+
+priv fn parse_tuple_element(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    if eat(mut parser, .Ellipsis)? {
+        let type = if at_tuple_name(parser)? { parse_tuple_member(mut parser)? } else { parse_item_type(mut parser)? }
+        if parser.tree.node(type).data is .TupleMember { is_optional: true, .. } {
+            fail Error { at: start, kind: .RestWithMark }
+        }
+        return finish(mut parser, start, .RestType { type })
+    }
+    if at_tuple_name(parser)? {
+        // TypeScript wants a word that may start a type here, but not after `...`.
+        refuse_reserved_type(parser)?
+        return parse_tuple_member(mut parser)?
+    }
+    let type = parse_item_type(mut parser)?
+    if parser.token.kind != .Question { return type }
+    // The mark binds as tight as `[]`: `A | B?` would be for `B` alone.
+    let is_whole = !(parser.tree.node(type).data is .UnionType { .. } | .IntersectionType { .. } | .FunctionType { .. }
+        | .TypeOperator { .. } | .InferType { .. } | .ConditionalType { .. })
+    if !is_whole || parser.token.after_line_break { fail unexpected(parser) }
+    step(mut parser)?
+    finish(mut parser, start, .OptionalType { type })
+}
+
+// `a:` or `a?:`
+priv fn at_tuple_name(parser: Parser) -> bool fails { Error } {
+    if !is_name(parser.token.kind) { return false }
+    let at = trivia_end(parser, parser.token.end.to_u64())?
+    if byte_at(parser.source, at) == '?' { at = trivia_end(parser, at + 1)? }
+    byte_at(parser.source, at) == ':'
+}
+
+priv fn parse_tuple_member(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let name = leaf(mut parser, .Name { has_escape: parser.token.needs_decoding })?
+    let is_optional = eat(mut parser, .Question)?
+    expect(mut parser, .Colon)?
+    let type = parse_inner_type(mut parser)?
+    finish(mut parser, start, .TupleMember { name, type, is_optional })
+}

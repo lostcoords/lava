@@ -1,0 +1,34 @@
+namespace lava.race
+
+priv const RUNS: u64 = 21
+
+// The JavaScript files run as scripts, and `checker.ts` is a module.
+pub fn options_of(path: str) -> lava.Options {
+    if path.ends_with(".d.ts") { return lava.Options { dialect: .Declarations } }
+    if path.ends_with(".tsx") { return lava.Options { goal: .Module, dialect: .TypeScript, has_jsx: true } }
+    if path.ends_with(".ts") { return lava.Options { goal: .Module, dialect: .TypeScript } }
+    if path.contains(".module.js") { return lava.Options { goal: .Module } }
+    lava.Options {}
+}
+
+// Times `run` alone. Its result is freed after the clock stops, as for the others.
+pub fn time<T>(step: str, run: () -> T fails E, count_of: T -> u64) -> str fails E {
+    let hw = std.perf.HwCounters.open()
+    defer std.perf.HwCounters.close(move hw)
+    let micros: Vec<u64> = []
+    let cycles = std.u64.MAX
+    let instructions = std.u64.MAX
+    let count: u64 = 0
+    for _ in 0..RUNS {
+        let before = hw.read()
+        let start = std.perf.now_ns()
+        let result = run()?
+        micros.push((std.perf.now_ns() - start) / 1000)
+        let after = hw.read()
+        cycles = std.num.min(cycles, (after.cycles ?? 0) - (before.cycles ?? 0))
+        instructions = std.num.min(instructions, (after.instructions ?? 0) - (before.instructions ?? 0))
+        count = count_of(result)
+    }
+    micros.sort()
+    "$step ${micros[RUNS / 2]} $count $cycles $instructions\n"
+}

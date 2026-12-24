@@ -1,0 +1,88 @@
+namespace lava
+
+// https://tc39.es/ecma262/#prod-SuperProperty
+priv fn parse_super(mut parser: Parser) -> NodeId fails { Error } {
+    let at = parser.token.start
+    let node = leaf(mut parser, .Super)?
+    let is_right = match parser.token.kind {
+        .LeftParen => parser.context.has_super_call,
+        .Dot | .LeftBracket => parser.context.has_super_property,
+        _ => fail unexpected(parser),
+    }
+    if !is_right { refuse(mut parser, at, .SuperOutOfPlace)? }
+    node
+}
+
+// At the `.` of `new.target`.
+priv fn parse_new_target(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    if !parser.context.has_new_target { refuse(mut parser, start, .NewTargetOutOfPlace)? }
+    step(mut parser)?
+    expect_word(mut parser, b"target")?
+    finish(mut parser, start, .NewTarget)
+}
+
+// https://tc39.es/ecma262/#prod-ImportCall
+priv fn parse_import_expression(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    end_import_expression(mut parser, start)?
+}
+
+priv fn end_import_expression(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let phase: ImportPhase = .Evaluation
+    if eat(mut parser, .Dot)? {
+        if parser.token.kind == .Defer {
+            phase = .Defer
+            step(mut parser)?
+        } else if is_word(parser, b"source") {
+            phase = .Source
+            step(mut parser)?
+        } else {
+            if !(parser.goal is .Module | .Expression) {
+                refuse(mut parser, parser.token.start, .ImportMetaOutsideModule)?
+            }
+            expect_word(mut parser, b"meta")?
+            parser.tree.has_module_syntax = parser.goal is .Module
+            return finish_import(mut parser, start, .ImportMeta)
+        }
+    } else if parser.token.kind != .LeftParen {
+        fail Error { at: parser.token.start, kind: .ModuleOnly }
+    }
+    expect(mut parser, .LeftParen)?
+    let source = parse_expression<Fresh>(mut parser, .Assignment)?
+    let options: Option<NodeId> = .None
+    if eat(mut parser, .Comma)? && parser.token.kind != .RightParen {
+        options = .Some(parse_expression<Fresh>(mut parser, .Assignment)?)
+        let _ = eat(mut parser, .Comma)?
+    }
+    expect(mut parser, .RightParen)?
+    finish_import(mut parser, start, .ImportCall { source, options, phase })
+}
+
+priv fn finish_import(mut parser: Parser, start: u32, data: Node.Data) -> NodeId {
+    let id = finish(mut parser, start, data)
+    parser.tree.import_expressions.push(id)
+    id
+}
+
+// https://tc39.es/ecma262/#prod-RelationalExpression, `#a in b`
+priv fn parse_private_in(mut parser: Parser) -> NodeId fails { Error } {
+    use_private(mut parser)?
+    let name = leaf(mut parser, .PrivateName { has_escape: parser.token.needs_decoding })?
+    if parser.token.kind != .In { fail expected(parser, .In) }
+    name
+}
+
+priv fn is_word(parser: Parser, word: [u8]) -> bool {
+    is_text(parser.source, parser.token, word)
+}
+
+// For words that are not keywords of the lexer.
+priv fn is_text(source: [u8], token: Token, word: [u8]) -> bool {
+    token.kind == .Identifier && text_of(source, token) == word
+}
+
+priv fn expect_word(mut parser: Parser, word: [u8]) fails { Error } {
+    if !is_word(parser, word) { fail unexpected(parser) }
+    step(mut parser)?
+}

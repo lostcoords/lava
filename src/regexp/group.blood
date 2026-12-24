@@ -1,0 +1,141 @@
+namespace lava
+
+// At `(`. Returns whether a quantifier may follow.
+priv fn parse_group(mut parser: PatternParser) -> bool fails { Error } {
+    let start = parser.at
+    parser.at += 1
+    if !skip(mut parser, '?') {
+        parse_capture(mut parser, start, .None)?
+        return true
+    }
+    match peek(parser) {
+        '=' | '!' => {
+            let kind: LookKind = if peek(parser) == '=' { .Ahead } else { .NotAhead }
+            parser.at += 1
+            let body = parse_group_body(mut parser, start)?
+            push_piece(mut parser, start, .Look { body, kind })
+            // https://tc39.es/ecma262/#prod-annexB-QuantifiableAssertion
+            parser.mode == .Plain
+        },
+        '<' if peek_at(parser, 1) is '=' | '!' => {
+            let kind: LookKind = if peek_at(parser, 1) == '=' { .Behind } else { .NotBehind }
+            parser.at += 2
+            let body = parse_group_body(mut parser, start)?
+            push_piece(mut parser, start, .Look { body, kind })
+            false
+        },
+        '<' => {
+            let name = parser.at + 1
+            let text = take_group_name(mut parser)?
+            if !parser.near.insert(text.clone()) { fail pattern_error(.DuplicateGroupName, name) }
+            parser.names.push(move text)
+            parse_capture(mut parser, start, std.NonMaxU32.new(name.to_u32()))?
+            true
+        },
+        _ => {
+            let (added, removed) = take_modifiers(mut parser)?
+            let body = parse_group_body(mut parser, start)?
+            push_piece(mut parser, start, .PlainGroup { body, added, removed })
+            true
+        },
+    }
+}
+
+priv fn parse_capture(mut parser: PatternParser, start: u64, name: Option<std.NonMaxU32>) fails { Error } {
+    parser.pattern.group_count += 1
+    let index = parser.pattern.group_count
+    let body = parse_group_body(mut parser, start)?
+    push_piece(mut parser, start, .Group { body, index, name })
+}
+
+priv fn parse_group_body(mut parser: PatternParser, start: u64) -> PieceId fails { Error } {
+    let body = parse_disjunction(mut parser)?
+    if !skip(mut parser, ')') { fail pattern_error(.UnterminatedGroup, start) }
+    body
+}
+
+// https://tc39.es/ecma262/#prod-RegularExpressionModifiers, up to its `:`.
+priv fn take_modifiers(mut parser: PatternParser) -> (Modifiers, Modifiers) fails { Error } {
+    let start = parser.at
+    let sets = [Modifiers {}; 2]
+    let part: u64 = 0
+    let count: u64 = 0
+    loop {
+        let c = peek(parser)
+        if c == ':' { break }
+        let is_repeated = match c {
+            'i' => sets[0].ignore_case || sets[1].ignore_case,
+            'm' => sets[0].multiline || sets[1].multiline,
+            's' => sets[0].dot_all || sets[1].dot_all,
+            '-' => part == 1,
+            _ => fail pattern_error(.InvalidGroup, start),
+        }
+        if is_repeated { fail pattern_error(.InvalidModifiers, parser.at) }
+        match c {
+            'i' => sets[part].ignore_case = true,
+            'm' => sets[part].multiline = true,
+            's' => sets[part].dot_all = true,
+            _ => part = 1,
+        }
+        parser.at += 1
+        count += 1
+    }
+    if part == 1 && count == 1 { fail pattern_error(.InvalidModifiers, start) }
+    parser.at += 1
+    (sets[0], sets[1])
+}
+
+// https://tc39.es/ecma262/#prod-GroupName, at its `<`. The text has no escapes.
+priv fn take_group_name(mut parser: PatternParser) -> str fails { Error } {
+    let start = parser.at
+    if !skip(mut parser, '<') { fail pattern_error(.InvalidGroupName, start) }
+    let text = std.bytes.Bytes.new()
+    while !skip(mut parser, '>') {
+        if parser.at >= parser.end { fail pattern_error(.InvalidGroupName, start) }
+        let c: u32 = 0
+        if peek(parser) == '\\' {
+            let .Some(escape) = pattern_unicode_escape(parser, parser.at + 1, true) else {
+                fail pattern_error(.InvalidGroupName, start)
+            }
+            c = escape.value
+            parser.at += 1 + escape.len
+        } else {
+            let char = char_at(parser.source, parser.at)
+            let value: u32 = char.c
+            c = value
+            parser.at += char.len
+        }
+        if !(if text.len() == 0 { is_id_start(c) } else { is_id_part(c) }) {
+            fail pattern_error(.InvalidGroupName, start)
+        }
+        let _ = text.push_scalar(c)
+    }
+    if text.len() == 0 { fail pattern_error(.InvalidGroupName, start) }
+    text.to_str() catch { std.Malformed { .. } => fail pattern_error(.InvalidGroupName, start) }
+}
+
+// https://tc39.es/ecma262/#sec-countleftcapturingparenswithin, also of the groups that come later.
+priv fn count_groups(mut parser: PatternParser) -> GroupCount {
+    if parser.groups is .Some(known) { return known }
+    let groups = GroupCount { count: 0, has_names: false }
+    let in_class = false
+    let at = parser.from
+    while at < parser.end {
+        match parser.source[at] {
+            '\\' => at += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class => {
+                let is_plain = byte_at(parser.source, at + 1) != '?'
+                let is_named = !is_plain && byte_at(parser.source, at + 2) == '<'
+                    && !(byte_at(parser.source, at + 3) is '=' | '!')
+                if is_plain || is_named { groups.count += 1 }
+                groups.has_names = groups.has_names || is_named
+            },
+            _ => (),
+        }
+        at += 1
+    }
+    parser.groups = .Some(groups)
+    groups
+}

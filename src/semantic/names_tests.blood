@@ -1,0 +1,93 @@
+namespace lava
+
+priv const PIECES: [str; 12] = ["a", "b", "_", "$$", "é", "aa", "ab", "name", "someName", "eightlen", "x1", "😀"]
+
+// Words of 1 to 5 pieces, so that many are the same, or differ only after 8 or 16 bytes.
+priv fn random_words(mut t: std.Tape) -> str {
+    let text = ""
+    for _ in 0..t.pick(400) + 1 {
+        for _ in 0..t.pick(5) + 1 { text.push(PIECES[t.pick(PIECES.len())]) }
+        text.push(" ")
+    }
+    text.trim()
+}
+
+// For each word the number of the first word that is the same.
+priv fn first_by_map(text: str) -> Vec<u64> {
+    let seen: Map<str, u64> = Map.new()
+    let firsts: Vec<u64> = []
+    for word in text.split(" ") {
+        let count = seen.len()
+        let first = seen.lookup(word) ?? count
+        if first == count { seen.insert(word.clone(), count) }
+        firsts.push(first)
+    }
+    firsts
+}
+
+// Every third word is given as the text of another source.
+priv fn first_by_names(text: str) -> Vec<u64> {
+    let source = std.bytes.of_str(text)
+    let names = names_with_room(0)
+    let firsts: Vec<u64> = []
+    let at: u64 = 0
+    for word in text.split(" ") {
+        let id = if firsts.len() % 3 == 2 {
+            intern_other(mut names, source, std.bytes.of_str(word))
+        } else {
+            intern(mut names, source, at.to_u32(), word.len().to_u32())
+        }
+        firsts.push(id.raw.to_u64())
+        at += word.len() + 1
+    }
+    // A hash must reach every slot after the table has grown, and half of them stay free.
+    assert names.slots.len() == 1 << (64 - names.shift) && names.all.len() * 2 <= names.slots.len()
+    firsts
+}
+
+test "names get the number of the first with the same text" (seed: u64) {
+    verify.compare<str, Vec<u64>>(
+        .{ name: "names", seed, trials: 200 },
+        { mut t: std.Tape => random_words(mut t) },
+        { text: str => first_by_names(text) },
+        { text: str => first_by_map(text) },
+    )
+}
+
+// Two texts whose first 16 bytes give the same hash: `low` hides the difference of `high`.
+@overflow(wrap)
+priv fn colliding(high: u64) -> [u8; 16] {
+    let bytes = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut bytes, 0, high.rotate_left(29))
+    std.bytes.store_u64_le_slice(mut bytes, 8, high)
+    bytes
+}
+
+test "names with the same hash stay apart" {
+    let source = std.bytes.Bytes.new()
+    for high in 1..=20 { source.push_bytes(colliding(high)) }
+    source.push_bytes([0u8; 16])
+    let hash = key_of(source.view_of(), 0, 16).hash
+    for i in 1..20 { assert key_of(source.view_of(), i * 16, 16).hash == hash }
+    let names = names_with_room(0)
+    for i in 0..20 { assert intern(mut names, source.view_of(), (i * 16).to_u32(), 16).raw == i }
+    for i in 0..20 { assert intern(mut names, source.view_of(), (i * 16).to_u32(), 16).raw == i }
+}
+
+// Two long texts that differ after 16 bytes and have the same hash: the last 8 bytes take the difference back.
+@overflow(wrap)
+priv fn colliding_long(word: u64) -> [u8; 32] {
+    let bytes = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut bytes, 16, word)
+    std.bytes.store_u64_le_slice(mut bytes, 24, hash_of(hash_of(0, 0) ^ word, 0))
+    bytes
+}
+
+test "long names with the same hash stay apart" {
+    let source = std.bytes.Bytes.new()
+    source.push_bytes(colliding_long(1))
+    source.push_bytes(colliding_long(2))
+    let names = names_with_room(0)
+    assert key_of(source.view_of(), 0, 32).hash == key_of(source.view_of(), 32, 32).hash
+    assert intern(mut names, source.view_of(), 0, 32) != intern(mut names, source.view_of(), 32, 32)
+}

@@ -1,0 +1,50 @@
+namespace lava
+
+test "a statement that the grammar refuses gives its error and where it is" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("{ a", 3, .UnexpectedToken),
+        ("a }", 2, .UnexpectedToken),
+        ("if a", 3, .UnexpectedToken),
+        ("if (a) else b", 7, .UnexpectedToken),
+        ("else a", 0, .UnexpectedToken),
+        ("while () a", 7, .UnexpectedToken),
+        ("do a while (b)", 5, .UnexpectedToken),
+        ("for (a; b) c", 9, .UnexpectedToken),
+        ("for (a b", 7, .UnexpectedToken),
+        ("for (var a, b in c) d", 14, .UnexpectedToken),
+        ("for (let a = 1 of b) c", 15, .UnexpectedToken),
+        ("for (a of b, c) d", 11, .UnexpectedToken),
+        ("for (1 in a) b", 5, .InvalidTarget),
+        ("for (a + b of c) d", 5, .InvalidTarget),
+        ("for (const a; ;) b", 12, .MissingValue),
+        ("const a", 7, .MissingValue),
+        ("let [a]", 7, .MissingValue),
+        ("var { a }, b = c", 9, .MissingValue),
+        ("var 1", 4, .UnexpectedToken),
+        ("var if", 4, .ReservedName),
+        ("var [...a, b] = c", 9, .UnexpectedToken),
+        ("var { ...{ a } } = b", 9, .UnexpectedToken),
+        ("var { a: 1 } = b", 9, .UnexpectedToken),
+        ("var { if } = b", 9, .UnexpectedToken),
+        ("var { 'a' } = b", 10, .UnexpectedToken),
+        ("throw\na", 6, .UnexpectedToken),
+        ("break 1", 6, .UnexpectedToken),
+        ("try { }", 7, .UnexpectedToken),
+        ("try { } catch () { }", 15, .UnexpectedToken),
+        ("switch (a) { b }", 13, .UnexpectedToken),
+        ("switch (a) { default: default: }", 22, .UnexpectedToken),
+        ("(a): b", 3, .UnexpectedToken),
+        ("a.b: c", 3, .UnexpectedToken),
+        ("debugger a", 9, .UnexpectedToken),
+        ("var a b", 6, .UnexpectedToken),
+    ]
+    assert wrong_errors(cases) == ""
+}
+
+test "forms that TypeScript refuses and the specification allows" {
+    let sources: Vec<str> = [
+        "for (let.a in b) c", "for (let in a) b", "for (let = 1; ;) a", "for (let; ;) a", "async(...a)", "f(a, async)",
+        "class A { #a; b() { a?.#a } }",
+    ]
+    assert refused_sources(sources, .Script) == ""
+}

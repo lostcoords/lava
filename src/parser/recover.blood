@@ -1,0 +1,438 @@
+namespace lava
+
+/// The result of `parse_recovering`.
+pub struct Recovered {
+    /// Code that could not be parsed is a `Skipped` node.
+    pub tree: Tree,
+    /// In source order. Empty if the source has no syntax errors.
+    pub errors: Vec<Error>,
+}
+
+// A source with more is no code that somebody writes.
+priv const MOST_ERRORS: u64 = 1000
+
+/// Parses `source` and continues after syntax errors, for editors and similar tools. A statement or member with an
+/// error becomes a `Skipped` node, and the code around it is parsed as usual. After 1,000 errors, the rest of the
+/// source becomes one `Skipped` node. A source without errors costs the same as with `parse`. A source with errors is
+/// parsed twice.
+pub fn parse_recovering(
+    source: [u8],
+    options: Options = Options {},
+    private_names: Option<[str]> = .None,
+) -> Recovered requires source.len() <= std.u32.MAX.to_u64() {
+    let first_error = try {
+        return Recovered { tree: parse(source, options, private_names)?, errors: [] }
+    } catch { error => error }
+    let parser = open_parser(source, options)
+    parser.recovers = true
+    if parser.goal is .Expression || private_names is .Some(_) { parser.privates.depth = 1 }
+    try { read_first(mut parser)? } catch { error => skip_first(mut parser, error) }
+    let first = mark_item(parser)
+    try { parse_goal(mut parser)? } catch { error => skip_rest(mut parser, first, error) }
+    try { check_whole(parser, private_names)? } catch { error => note_error(mut parser, error) }
+    let errors = std.mem.take(mut parser.errors)
+    // What was skipped may declare it.
+    if has_skipped(parser.tree) { errors.retain({ error => error.kind != .UndeclaredPrivateName }) }
+    // A guess that goes on after an error may take another way.
+    if !errors.any({ error => error.at <= first_error.at }) { errors.push(first_error) }
+    errors.sort_by_key { error => error.at }
+    // A guess may read a place twice.
+    errors.dedup()
+    close_program(mut parser)
+    let Parser { tree, lexer, .. } = move parser
+    end_tree(mut tree, move lexer, options.dialect)
+    Recovered { tree: move tree, errors: move errors }
+}
+
+// Whether a statement or a member is not in the tree.
+priv fn has_skipped(tree: Tree) -> bool {
+    tree.nodes().any({ node => node.data is .Skipped && node.end > node.start })
+}
+
+// The lists that go on after a wrong item.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum ItemList { Program, Block, Cases, Case, Namespace, Members, TypeMembers }
+
+// What an item may leave behind when it fails in its middle. A guess never does with what is not in `Checkpoint`.
+priv struct ItemMark {
+    before: Checkpoint,
+    labels: u64,
+    first_label: u64,
+    names: u64,
+    named_classes: u64,
+    declares: bool,
+}
+
+priv fn mark_item(parser: Parser) -> ItemMark {
+    ItemMark {
+        before: checkpoint(parser),
+        labels: parser.labels.open.len(),
+        first_label: parser.labels.base,
+        names: parser.privates.names.len(),
+        named_classes: parser.privates.classes.len(),
+        declares: parser.declares,
+    }
+}
+
+priv fn back_to(mut parser: Parser, mark: ItemMark) {
+    // The errors in what is skipped are errors still.
+    rewind(mut parser, Checkpoint { errors: parser.errors.len(), ..mark.before })
+    parser.labels.open.truncate(mark.labels)
+    parser.labels.base = mark.first_label
+    parser.privates.names.truncate(mark.names)
+    parser.privates.classes.truncate(mark.named_classes)
+    parser.declares = mark.declares
+}
+
+// One for each place is enough: `f(;` has no operand and no `)`, and one `}` may be missing for many blocks.
+priv fn note_error(mut parser: Parser, error: Error) {
+    let count = parser.errors.len()
+    if count == 0 || parser.errors[count - 1].at != error.at { parser.errors.push(error) }
+}
+
+// For an error that leaves the code around it as clear as before: `parse_recovering` notes it and goes on.
+@cold
+priv fn refuse(mut parser: Parser, at: u32, kind: Error.Kind) fails { Error } {
+    if !parser.recovers { fail Error { at, kind } }
+    note_error(mut parser, Error { at, kind })
+}
+
+// Where an operand or a name is missing: `let a = ;`, `f(a, )` or `a.` at the end of a line. A `Skipped` without a text
+// stands for it. What stands there in its place is not read.
+@cold
+priv fn missing(mut parser: Parser) -> NodeId fails { Error } {
+    let error = unexpected(parser)
+    if !parser.recovers || parser.errors.len() >= MOST_ERRORS || !ends_operand_place(parser) { fail error }
+    note_error(mut parser, error)
+    find_last_end(mut parser)?
+    push_node(mut parser.tree, parser.last_end, parser.last_end, .Skipped)
+}
+
+// The quick readers of `a.` and `a:` leave `last_end` before what they read.
+priv fn find_last_end(mut parser: Parser) fails { Error } {
+    let to = parser.token
+    let comments = parser.lexer.comments.len()
+    rewind_lexer(mut parser.lexer, parser.last_end.to_u64(), comments)
+    loop {
+        let token = parser.lexer.next()?
+        if token.start >= to.start { break }
+        parser.last_end = token.end
+    }
+    rewind_lexer(mut parser.lexer, to.end.to_u64(), comments)
+}
+
+priv fn ends_operand_place(parser: Parser) -> bool {
+    let kind = parser.token.kind
+    let is_end = kind is .Semicolon | .Comma | .RightParen | .RightBracket | .RightBrace | .Colon | .End
+    is_end || (parser.token.after_line_break && starts_only_statement(kind, true))
+}
+
+// The items of a list up to its end, which stays. They go to `pending`.
+priv fn recover_items(mut parser: Parser, list: ItemList) fails { Error } {
+    descend(mut parser)?
+    while !ends_list(parser, list) {
+        // It is no member.
+        if list == .Members && parser.token.kind == .Semicolon {
+            step(mut parser)?
+            continue
+        }
+        let mark = mark_item(parser)
+        let first = parser.token.start
+        let item: Option<NodeId> = try {
+            let id = parse_list_item(mut parser, list)?
+            // Nothing but what is missing was found.
+            if parser.token.start == first { fail unexpected(parser) }
+            .Some(id)
+        } catch {
+            error => {
+                if parser.errors.len() >= MOST_ERRORS {
+                    if list != .Program { fail error }
+                    return skip_rest(mut parser, mark, error)
+                }
+                skip_item(mut parser, mark, error, list)
+                .None
+            }
+        }
+        if item is .Some(id) { parser.pending.push(id) }
+    }
+    ascend(mut parser)
+    if parser.token.kind is .RightBrace | .Case | .Default || list == .Program { return }
+    let error = expected(parser, .RightBrace)
+    note_error(mut parser, error)
+}
+
+priv fn ends_list(parser: Parser, list: ItemList) -> bool {
+    match parser.token.kind {
+        .End => true,
+        .RightBrace => list != .Program,
+        .Case | .Default => list == .Case,
+        _ => list is .Members | .TypeMembers && starts_declaration(parser),
+    }
+}
+
+// Whether a line can not be a member: `let a`, but not `let: a` or `let()`. Then the `}` before it is missing.
+priv fn starts_declaration(parser: Parser) -> bool {
+    let is_word = parser.token.kind is .Class | .Interface | .Enum | .Var | .Let | .Const | .Function | .Export
+        | .Import | .Namespace | .Type
+    if !is_word || !parser.token.after_line_break { return false }
+    // The name is on the same line: a field needs no `;`.
+    let at = parser.token.end.to_u64()
+    while byte_at(parser.source, at) is ' ' | '\t' { at += 1 }
+    starts_word(byte_at(parser.source, at))
+}
+
+priv fn parse_list_item(mut parser: Parser, list: ItemList) -> NodeId fails { Error } {
+    match list {
+        .Program => parse_program_item(mut parser)?,
+        .Block => parse_statement(mut parser)?,
+        .Namespace => parse_module_item(mut parser)?,
+        .Case => parse_script_item(mut parser)?,
+        .Cases => parse_case(mut parser)?,
+        .Members => parse_member(mut parser)?,
+        .TypeMembers => parse_type_member(mut parser)?,
+    }
+}
+
+// Puts a `Skipped` in the place of an item that failed, and goes to where the next one may start.
+priv fn skip_item(mut parser: Parser, mark: ItemMark, error: Error, list: ItemList) {
+    // A word that the scanner refused is not in `token`.
+    let stop = std.num.max(error.at, parser.token.start)
+    note_error(mut parser, error)
+    back_to(mut parser, mark)
+    let start = parser.token.start
+    skip_tokens(mut parser, stop, list)
+    // What comes from here on is read again, so one error of it is enough to say why this failed.
+    let is_there = false
+    let from = parser.token.start
+    parser.errors.retain({ one => one.at < from || !std.mem.replace(mut is_there, true) })
+    let skipped = push_node(mut parser.tree, start, std.num.max(parser.last_end, start), .Skipped)
+    parser.pending.push(skipped)
+}
+
+// The scanner refused the first token.
+priv fn skip_first(mut parser: Parser, error: Error) {
+    note_error(mut parser, error)
+    skip_line(mut parser, error.at, parser.lexer.comments.len())
+    let skipped = push_node(mut parser.tree, error.at, parser.last_end, .Skipped)
+    parser.pending.push(skipped)
+}
+
+priv fn skip_rest(mut parser: Parser, first: ItemMark, error: Error) {
+    note_error(mut parser, error)
+    back_to(mut parser, first)
+    let end = parser.source.len().to_u32()
+    let skipped = push_node(mut parser.tree, parser.token.start, end, .Skipped)
+    parser.pending.push(skipped)
+}
+
+// A bracket that is open in what is skipped.
+@derive(Copy)
+priv struct OpenBracket {
+    kind: Token.Kind,
+    // That of a `for`, which may hold a `;`.
+    is_loop: bool = false,
+    // Whether it was open before the error.
+    is_early: bool = false,
+    // Whether it is a brace or in one.
+    is_in_braces: bool = false,
+    // Whether a `)` or a `]` that comes next closes one, this or one around it.
+    ends_at_paren: bool = false,
+    ends_at_bracket: bool = false,
+}
+
+@derive(Copy)
+priv struct Resume {
+    token: Token,
+    last_end: u32,
+    comments: u64,
+    // How many brackets are open there.
+    level: u64,
+}
+
+// From the start of an item that failed at `stop` to where the next one may start: after a `;`, at a line that starts
+// as a statement does, or at the `}` of the list. At least one token is skipped.
+priv fn skip_tokens(mut parser: Parser, stop: u32, list: ItemList) {
+    let start = parser.token.start
+    let open: Vec<OpenBracket> = []
+    // The last line before the error that starts with a word that only starts a statement: `f(` and then `let a`.
+    let earlier: Option<Resume> = .None
+    let before: Token.Kind = .Semicolon
+    let regexp_from: u32 = 0
+    // Whether the last token closed a block, as in `if (a {` and `}`, where a `(` stays open.
+    let ends_block = false
+    while parser.token.kind != .End {
+        let token = parser.token
+        let is_line = token.after_line_break && token.start > start
+        let is_free = open.len() == 0
+        let is_in_braces = !is_free && open[open.len() - 1].kind == .LeftBrace
+        // A statement in braces that were open at the error: they are no block, as a block goes on by itself.
+        let is_in_block = is_in_braces && !open[open.len() - 1].is_early
+        let is_start = is_line && !is_in_block && starts_only_statement(token.kind, is_free)
+        if is_start && !(is_in_braces && is_key_here(parser)) {
+            let comments = parser.lexer.comments.len()
+            let here = Resume { token, last_end: parser.last_end, comments, level: open.len() }
+            if token.start >= stop { return go_back(mut parser, earlier ?? here) }
+            earlier = .Some(here)
+        }
+        if token.start >= stop {
+            if earlier is .Some(line) { return go_back(mut parser, line) }
+            if (is_free || ends_block) && is_line && !goes_on(token.kind) { return }
+            // It closes the block, though a `(` may be open.
+            let is_end = token.kind == .RightBrace && (is_free || !open[open.len() - 1].is_in_braces)
+            if is_end && list != .Program { return }
+            let ends_here = token.kind == .Semicolon && !is_in_braces && (is_free || !open[open.len() - 1].is_loop)
+            if ends_here || is_end { return skip_token(mut parser, before, mut regexp_from) }
+        }
+        ends_block = false
+        match token.kind {
+            .LeftParen | .LeftBracket | .LeftBrace | .TemplateHead => {
+                let is_brace = token.kind is .LeftBrace | .TemplateHead
+                let around: Option<OpenBracket> = if is_free || is_brace { .None } else { .Some(open[open.len() - 1]) }
+                open.push(OpenBracket {
+                    kind: token.kind,
+                    is_loop: before is .For | .Await && token.kind == .LeftParen,
+                    is_early: token.start < stop,
+                    is_in_braces: is_brace || (!is_free && open[open.len() - 1].is_in_braces),
+                    ends_at_paren: token.kind == .LeftParen || (around is .Some(one) && one.ends_at_paren),
+                    ends_at_bracket: token.kind == .LeftBracket || (around is .Some(one) && one.ends_at_bracket),
+                })
+            },
+            .RightParen | .RightBracket | .RightBrace => {
+                let was_late = !is_free && !open[open.len() - 1].is_early
+                close_bracket(mut parser, mut open)
+                // The function or object that this line is in has ended.
+                if earlier is .Some(line) && open.len() < line.level { earlier = .None }
+                let is_out = open.len() == 0 || !open[open.len() - 1].is_in_braces
+                ends_block = token.kind == .RightBrace && was_late && is_out
+            },
+            _ => (),
+        }
+        before = parser.token.kind
+        skip_token(mut parser, before, mut regexp_from)
+    }
+}
+
+// `default: 1` in an object.
+priv fn is_key_here(parser: Parser) -> bool {
+    let next = byte_after(parser, parser.token.end) catch { Error { .. } => return false }
+    next is ':' | ','
+}
+
+priv fn go_back(mut parser: Parser, to: Resume) {
+    parser.token = to.token
+    parser.last_end = to.last_end
+    rewind_lexer(mut parser.lexer, to.token.end.to_u64(), to.comments)
+}
+
+// At a closing bracket. The `}` in a template goes on with its text. One that closes nothing changes nothing, and
+// to know that may not take a look at all of `open`.
+priv fn close_bracket(mut parser: Parser, mut open: Vec<OpenBracket>) {
+    let kind = parser.token.kind
+    if open.len() == 0 { return }
+    let last = open[open.len() - 1]
+    let has_pair = match kind {
+        .RightParen => last.ends_at_paren,
+        .RightBracket => last.ends_at_bracket,
+        _ => last.is_in_braces,
+    }
+    if !has_pair { return }
+    let i = open.len() - 1
+    while !is_pair(open[i].kind, kind) { i -= 1 }
+    if open[i].kind != .TemplateHead { return open.truncate(i) }
+    parser.token = parser.lexer.rescan_template(parser.token) catch {
+        Error { .. } => {
+            // No template that is open has an end.
+            let first: u64 = 0
+            while open[first].kind != .TemplateHead { first += 1 }
+            return open.truncate(first)
+        }
+    }
+    open.truncate(if parser.token.kind == .TemplateMiddle { i + 1 } else { i })
+}
+
+priv fn is_pair(open: Token.Kind, close: Token.Kind) -> bool {
+    match open {
+        .LeftParen => close == .RightParen,
+        .LeftBracket => close == .RightBracket,
+        _ => close == .RightBrace,
+    }
+}
+
+// The token after this one. After what the scanner refuses it goes on at the next line. Before `regexp_from` no RegExp
+// has an end.
+priv fn skip_token(mut parser: Parser, before: Token.Kind, mut regexp_from: u32) {
+    let may_be_regexp = parser.token.start >= regexp_from && !ends_operand(before)
+    if parser.token.kind is .Slash | .SlashAssign && may_be_regexp {
+        parser.token = parser.lexer.rescan_regexp(parser.token) catch {
+            Error { .. } => {
+                regexp_from = line_end(parser.source, parser.token.end.to_u64()).to_u32()
+                parser.token
+            }
+        }
+    }
+    let known = parser.lexer.comments.len()
+    step(mut parser) catch { Error { at, .. } => skip_line(mut parser, std.num.max(at, parser.token.end), known) }
+}
+
+priv fn line_end(source: [u8], from: u64) -> u64 {
+    let at = from
+    while at < source.len() && line_break_len(source, at) == 0 { at += 1 }
+    at
+}
+
+priv fn skip_line(mut parser: Parser, from: u32, comments: u64) {
+    let at = from.to_u64()
+    let length = parser.source.len()
+    loop {
+        at = line_end(parser.source, at)
+        parser.last_end = at.to_u32()
+        rewind_lexer(mut parser.lexer, at, comments)
+        let found: Option<Token> = try { .Some(parser.lexer.next()?) } catch {
+            Error { at: wrong, .. } => {
+                at = std.num.max(at + 1, wrong.to_u64())
+                .None
+            }
+        }
+        if found is .Some(token) {
+            parser.token = token
+            return
+        }
+        if at >= length {
+            let end = length.to_u32()
+            parser.token = Token { start: end, end, kind: .End }
+            return
+        }
+    }
+}
+
+// Whether a `/` after it divides.
+priv fn ends_operand(kind: Token.Kind) -> bool {
+    match kind {
+        .RightParen | .RightBracket | .RightBrace | .NumberLiteral | .BigIntLiteral | .StringLiteral | .RegExpLiteral
+        | .TemplateLiteral | .TemplateTail | .This | .Super | .Null | .True | .False | .PlusPlus
+        | .MinusMinus => true,
+        _ => is_identifier(kind),
+    }
+}
+
+// What stands at the start of a line and can not go on with an expression. Between brackets some may be operands.
+priv fn starts_only_statement(kind: Token.Kind, is_free: bool) -> bool {
+    match kind {
+        .Var | .Let | .Const | .If | .For | .While | .Do | .Return | .Switch | .Try | .Throw | .Break | .Continue
+        | .Case | .Default | .Export | .Debugger => true,
+        .Function | .Class | .Import => is_free,
+        _ => false,
+    }
+}
+
+// Whether a line that starts with it may be a part of the line before.
+priv fn goes_on(kind: Token.Kind) -> bool {
+    match kind {
+        .RightParen | .RightBracket | .Comma | .Dot | .QuestionDot | .Question | .Colon | .Arrow | .Greater | .In
+        | .Instanceof | .Else | .Catch | .Finally | .As | .Satisfies | .Extends | .Implements => true,
+        // These start an operand too.
+        .Plus | .Minus | .Slash | .Less | .LeftParen | .LeftBracket | .PlusPlus | .MinusMinus | .Async => false,
+        _ => operator_of(kind).infix != .None,
+    }
+}

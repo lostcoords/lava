@@ -1,0 +1,371 @@
+namespace lava
+
+priv fn parse_statement(mut parser: Parser) -> NodeId fails { Error } {
+    descend(mut parser)?
+    let statement = match parser.token.kind {
+        .LeftBrace => parse_block(mut parser)?,
+        .Semicolon => leaf(mut parser, .Empty)?,
+        .Var => parse_variables(mut parser, .Var)?,
+        .Const if !parser.is_typescript => parse_variables(mut parser, .Const)?,
+        .Const => parse_const(mut parser)?,
+        .Let => parse_let(mut parser)?,
+        .If => parse_if(mut parser)?,
+        .For => parse_for(mut parser)?,
+        .While => parse_while(mut parser)?,
+        .Do => parse_do_while(mut parser)?,
+        .Return => parse_return(mut parser)?,
+        .Break | .Continue => parse_jump(mut parser)?,
+        .Throw => parse_throw(mut parser)?,
+        .Switch => parse_switch(mut parser)?,
+        .Try => parse_try(mut parser)?,
+        .With => parse_with(mut parser)?,
+        .Function => parse_function(mut parser, .Declaration)?,
+        .Class => parse_class(mut parser, .Declaration)?,
+        .Async => parse_async_statement(mut parser)?,
+        .Using => parse_using(mut parser)?,
+        .Await if parser.context.has_await => parse_await_statement(mut parser)?,
+        .At => parse_decorated_class(mut parser, .Declaration)?,
+        .Arguments if parser.context.refuses_arguments => {
+            // https://tc39.es/ecma262/#sec-static-semantics-containsarguments: only a label may have this name.
+            let word = parser.token
+            advance(mut parser)?
+            if parser.token.kind != .Colon { fail Error { at: word.start, kind: .ArgumentsInClass } }
+            let label = push_node(mut parser.tree, word.start, word.end, name_data(word, .Reference))
+            parse_labeled(mut parser, word.start, label)?
+        },
+        .Abstract | .Declare | .Enum | .Global | .Import | .Interface | .Module | .Namespace | .Type
+            if parser.is_typescript => parse_declaration_or_name(mut parser)?,
+        .Debugger => {
+            let start = parser.token.start
+            advance(mut parser)?
+            end_statement(mut parser)?
+            finish(mut parser, start, .Debugger)
+        },
+        // An operand may be missing, but not a whole statement.
+        .Comma | .RightParen | .RightBracket | .RightBrace | .Colon | .Case | .Default | .Export
+        | .End => fail unexpected(parser),
+        _ => {
+            let start = parser.token.start
+            let expression = parse_expression<Fresh>(mut parser, .Sequence)?
+            end_expression(mut parser, start, expression)?
+        },
+    }
+    ascend(mut parser)
+    statement
+}
+
+// Where the grammar has one statement and not a list, and what function it allows there.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum StatementPlace { Loop, If, Label }
+
+// A declaration other than `var` needs a list of statements.
+priv fn parse_nested(mut parser: Parser, place: StatementPlace) -> NodeId fails { Error } {
+    if parser.token.kind == .Let { return parse_nested_let(mut parser)? }
+    let statement = parse_statement(mut parser)?
+    check_nested(mut parser, statement, place)?
+    statement
+}
+
+// The body of the loop that starts at `start`.
+priv fn parse_loop_body(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let outer = parser.context
+    parser.context.can_break = true
+    parser.context.can_continue = true
+    open_loop(mut parser.labels, start)
+    let body = parse_nested(mut parser, .Loop)?
+    parser.context = outer
+    body
+}
+
+// https://tc39.es/ecma262/#sec-functiondeclarations-in-ifstatement-statement-clauses
+// https://tc39.es/ecma262/#sec-labelled-function-declarations
+priv fn check_nested(mut parser: Parser, statement: NodeId, place: StatementPlace) fails { Error } {
+    let start = parser.tree.node(statement).start
+    let is_function = parser.tree.node(statement).data is .FunctionDeclaration { .. }
+    if is_function && place != .Loop { need_sloppy(mut parser, start)? }
+    let node = parser.tree.node(statement)
+    let is_right = match node.data {
+        .ClassDeclaration { .. }
+        | .Decorated { .. }
+        | .Modified { .. }
+        | .Namespace { .. }
+        | .ImportEquals { .. }
+        | .FunctionOverload { .. } => false,
+        .Variables { kind, .. } => kind == .Var,
+        .FunctionDeclaration { signature, .. } => place != .Loop
+            && parser.tree.node(signature).data is .Signature { kind: .Normal, .. },
+        .Labeled { body, .. } => return check_nested(mut parser, body, if place == .Label { .Label } else { .Loop })?,
+        _ => true,
+    }
+    if !is_right { refuse(mut parser, node.start, .NestedDeclaration)? }
+}
+
+priv fn end_expression(mut parser: Parser, start: u32, expression: NodeId) -> NodeId fails { Error } {
+    if parser.token.kind == .Colon { return parse_labeled(mut parser, start, expression)? }
+    end_statement(mut parser)?
+    finish(mut parser, start, .ExpressionStatement { expression })
+}
+
+// https://tc39.es/ecma262/#sec-rules-of-automatic-semicolon-insertion
+@inline
+priv fn end_statement(mut parser: Parser) fails { Error } {
+    if eat(mut parser, .Semicolon)? { return }
+    if !may_end(parser) { fail unexpected(parser) }
+}
+
+@inline
+priv fn may_end(parser: Parser) -> bool {
+    parser.token.after_line_break || parser.token.kind is .Semicolon | .RightBrace | .End
+}
+
+priv fn parse_labeled(mut parser: Parser, start: u32, label: NodeId) -> NodeId fails { Error } {
+    let .Reference { has_escape, .. } = parser.tree.node(label).data else { fail unexpected(parser) }
+    set_node_data(mut parser.tree, label, .Label { has_escape })
+    advance(mut parser)?
+    open_label(mut parser.labels, parser.source, start, parser.token.start)?
+    let body = parse_nested(mut parser, .Label)?
+    let last = parser.labels.open.len() - 1
+    let is_used = parser.labels.open[last].is_used
+    parser.labels.open.truncate(last)
+    finish(mut parser, start, .Labeled { label, body, is_used })
+}
+
+// https://tc39.es/ecma262/#sec-directive-prologues-and-the-use-strict-directive
+priv fn parse_directives(mut parser: Parser, head: u32, is_simple: bool) fails { Error } {
+    while parser.token.kind == .StringLiteral {
+        if !parser.recovers {
+            if parse_directive(mut parser, head, is_simple)? { continue }
+            return
+        }
+        let mark = mark_item(parser)
+        let is_directive = try { parse_directive(mut parser, head, is_simple)? } catch {
+            error => {
+                skip_item(mut parser, mark, error, .Block)
+                false
+            }
+        }
+        if !is_directive { return }
+    }
+}
+
+// Gives whether the statement is one, and not only starts with a string.
+priv fn parse_directive(mut parser: Parser, head: u32, is_simple: bool) -> bool fails { Error } {
+    let start = parser.token.start
+    let expression = parse_expression<Fresh>(mut parser, .Sequence)?
+    end_statement(mut parser)?
+    let is_directive = parser.tree.node(expression).data is .String { .. }
+    let data: Node.Data = if is_directive { .Directive { expression } } else { .ExpressionStatement { expression } }
+    let statement = finish(mut parser, start, data)
+    parser.pending.push(statement)
+    if is_directive && is_use_strict(parser.source, parser.tree.node(expression)) {
+        start_strict(mut parser, start, head, is_simple)?
+    }
+    is_directive
+}
+
+// Statements up to `}`, which stays. The list starts at `from` in `pending`.
+priv fn parse_statements(mut parser: Parser, from: u64) -> ListId fails { Error } {
+    if parser.recovers {
+        recover_items(mut parser, .Block)?
+    } else {
+        while parser.token.kind != .RightBrace {
+            let statement = parse_statement(mut parser)?
+            parser.pending.push(statement)
+        }
+    }
+    close_list(mut parser.tree, mut parser.pending, from)
+}
+
+priv fn parse_block(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    expect(mut parser, .LeftBrace)?
+    let from = parser.pending.len()
+    let outer = parser.declares
+    parser.declares = false
+    let body = parse_statements(mut parser, from)?
+    let declares = parser.declares
+    parser.declares = outer
+    advance(mut parser)?
+    finish(mut parser, start, .Block { body, has_lexical_declaration: declares })
+}
+
+priv fn parse_condition(mut parser: Parser) -> NodeId fails { Error } {
+    expect(mut parser, .LeftParen)?
+    let condition = parse_expression<Fresh>(mut parser, .Sequence)?
+    expect(mut parser, .RightParen)?
+    condition
+}
+
+priv fn parse_if(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let condition = parse_condition(mut parser)?
+    let consequent = parse_nested(mut parser, .If)?
+    let alternate: Option<NodeId> = .None
+    if eat(mut parser, .Else)? { alternate = .Some(parse_nested(mut parser, .If)?) }
+    finish(mut parser, start, .If { condition, consequent, alternate })
+}
+
+priv fn parse_while(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let condition = parse_condition(mut parser)?
+    let body = parse_loop_body(mut parser, start)?
+    finish(mut parser, start, .While { condition, body })
+}
+
+priv fn parse_do_while(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let body = parse_loop_body(mut parser, start)?
+    expect(mut parser, .While)?
+    let condition = parse_condition(mut parser)?
+    // A `;` is always inserted here: `do {} while (a) b`.
+    let _ = eat(mut parser, .Semicolon)?
+    finish(mut parser, start, .DoWhile { body, condition })
+}
+
+priv fn parse_return(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    if !parser.context.has_return { refuse(mut parser, start, .ReturnOutsideFunction)? }
+    advance(mut parser)?
+    let argument: Option<NodeId> = .None
+    if !may_end(parser) { argument = .Some(parse_expression<Fresh>(mut parser, .Sequence)?) }
+    end_statement(mut parser)?
+    finish(mut parser, start, .Return { argument })
+}
+
+priv fn parse_jump(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let is_break = parser.token.kind == .Break
+    advance(mut parser)?
+    let label: Option<NodeId> = .None
+    if may_end(parser) {
+        let has_target = if is_break { parser.context.can_break } else { parser.context.can_continue }
+        if !has_target { refuse(mut parser, start, .OutsideLoop)? }
+    } else {
+        check_jump_label(mut parser, is_break)?
+        label = .Some(parse_name(mut parser, .Label)?)
+    }
+    end_statement(mut parser)?
+    finish(mut parser, start, if is_break { .Break { label } } else { .Continue { label } })
+}
+
+// https://tc39.es/ecma262/#sec-continue-statement-static-semantics-early-errors
+priv fn check_jump_label(mut parser: Parser, is_break: bool) fails { Error } {
+    let word = parser.token
+    if !is_name(word.kind) { fail unexpected(parser) }
+    let label = find_label(parser.labels, parser.source, word.start)?
+    let .Some(found) = label else { return refuse(mut parser, word.start, .UndeclaredLabel)? }
+    parser.labels.open[found].is_used = true
+    if !is_break && !parser.labels.open[found].is_loop {
+        refuse(mut parser, word.start, .ContinueWithoutLoop)?
+    }
+}
+
+priv fn parse_throw(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    if parser.token.after_line_break { fail unexpected(parser) }
+    let argument = parse_expression<Fresh>(mut parser, .Sequence)?
+    end_statement(mut parser)?
+    finish(mut parser, start, .Throw { argument })
+}
+
+priv fn parse_with(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    need_sloppy(mut parser, start)?
+    advance(mut parser)?
+    let object = parse_condition(mut parser)?
+    let body = parse_nested(mut parser, .Loop)?
+    finish(mut parser, start, .With { object, body })
+}
+
+priv fn parse_switch(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let value = parse_condition(mut parser)?
+    expect(mut parser, .LeftBrace)?
+    let from = parser.pending.len()
+    let outer = parser.context
+    parser.context.can_break = true
+    let declared = parser.declares
+    parser.declares = false
+    if parser.recovers {
+        recover_items(mut parser, .Cases)?
+    } else {
+        while parser.token.kind != .RightBrace {
+            let item = parse_case(mut parser)?
+            parser.pending.push(item)
+        }
+    }
+    check_defaults(mut parser, from)?
+    parser.context = outer
+    let declares = parser.declares
+    parser.declares = declared
+    advance(mut parser)?
+    let cases = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .Switch { value, cases, has_lexical_declaration: declares })
+}
+
+// A `switch` has at most one. Its cases are in `pending`, from `from`.
+priv fn check_defaults(mut parser: Parser, from: u64) fails { Error } {
+    let has_default = false
+    for i in from..parser.pending.len() {
+        let node = parser.tree.node(parser.pending[i])
+        if !(node.data is .Case { condition: .None, .. }) { continue }
+        if has_default { refuse(mut parser, node.start, .UnexpectedToken)? }
+        has_default = true
+    }
+}
+
+priv fn parse_case(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let condition: Option<NodeId> = .None
+    if !eat(mut parser, .Default)? {
+        expect(mut parser, .Case)?
+        condition = .Some(parse_expression<Fresh>(mut parser, .Sequence)?)
+    }
+    expect(mut parser, .Colon)?
+    let from = parser.pending.len()
+    if parser.recovers {
+        recover_items(mut parser, .Case)?
+    } else {
+        while !(parser.token.kind is .RightBrace | .Case | .Default) {
+            let statement = parse_script_item(mut parser)?
+            parser.pending.push(statement)
+        }
+    }
+    let body = close_list(mut parser.tree, mut parser.pending, from)
+    finish(mut parser, start, .Case { condition, body })
+}
+
+priv fn parse_try(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let block = parse_block(mut parser)?
+    let handler: Option<NodeId> = .None
+    if parser.token.kind == .Catch { handler = .Some(parse_catch(mut parser)?) }
+    let finalizer: Option<NodeId> = .None
+    if eat(mut parser, .Finally)? { finalizer = .Some(parse_block(mut parser)?) }
+    if handler is .None && finalizer is .None { fail unexpected(parser) }
+    finish(mut parser, start, .Try { block, handler, finalizer })
+}
+
+priv fn parse_catch(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let parameter: Option<NodeId> = .None
+    if eat(mut parser, .LeftParen)? {
+        let first = parser.token.start
+        let binding = parse_binding(mut parser)?
+        if parser.token.kind == .Colon && parser.is_typescript {
+            binding = parse_annotation(mut parser, first, binding)?
+        }
+        parameter = .Some(binding)
+        expect(mut parser, .RightParen)?
+    }
+    let body = parse_block(mut parser)?
+    finish(mut parser, start, .Catch { parameter, body })
+}

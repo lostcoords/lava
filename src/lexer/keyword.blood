@@ -1,0 +1,92 @@
+namespace lava
+
+@derive(Copy)
+priv struct Keyword {
+    head: u64 = 0,
+    tail: u32 = 0,
+    kind: Token.Kind = .Identifier,
+}
+
+@derive(Copy)
+priv struct Mask {
+    head: u64 = std.u64.MAX,
+    tail: u32 = std.u32.MAX,
+}
+
+priv const SPELLING: u64 = 12
+// Gives every keyword a slot of its own.
+priv const SLOTS: u64 = 0x951937204a4321d7
+priv const MASKS: [Mask; 64] = build_masks()
+priv const KEYWORDS: [Keyword; 256] = build_keywords()
+
+priv fn build_masks() -> [Mask; 64] {
+    let masks = [Mask {}; 64]
+    for len in 0..8 { masks[len] = Mask { head: (1 << (len * 8)) - 1, tail: 0 } }
+    for len in 8..SPELLING { masks[len].tail = (1 << ((len - 8) * 8).to_u32()) - 1 }
+    masks
+}
+
+priv fn build_keywords() -> [Keyword; 256] {
+    let slots = [Keyword {}; 256]
+    for i in Token.Kind.Abstract.index()..Token.Kind.count() {
+        let kind = Token.Kind.of(i)
+        let word = Keyword { kind, ..spelling_of(padded(kind.name()), kind.name().len()) }
+        assert slots[slot_of(word)].kind == .Identifier
+        slots[slot_of(word)] = word
+    }
+    slots
+}
+
+priv fn padded(word: [u8]) -> [u8; 12] {
+    let bytes = [0u8; 12]
+    for i in 0..std.num.min(word.len(), SPELLING) { bytes[i] = word[i] }
+    bytes
+}
+
+@inline(always)
+priv fn spelling_of(source: [u8], len: u64) -> Keyword {
+    let mask = MASKS[len]
+    Keyword { head: std.bytes.load_u64_le(source, 0) & mask.head, tail: std.bytes.load_u32_le(source, 8) & mask.tail }
+}
+
+@inline(always)
+priv fn slot_of(word: Keyword) -> u64 { word.head.wrapping_mul(SLOTS) >> 56 }
+
+@inline(always)
+priv fn word_kind(source: [u8], len: u64) -> Token.Kind {
+    // `spelling_of` and `slot_of` by hand: at the end of a long chain of expanded calls they stayed calls.
+    let mask = MASKS[len]
+    let head = std.bytes.load_u64_le(source, 0) & mask.head
+    let tail = std.bytes.load_u32_le(source, 8) & mask.tail
+    let known = KEYWORDS[head.wrapping_mul(SLOTS) >> 56]
+    let is_known = (known.head ^ head) | (known.tail ^ tail).to_u64() == 0
+    if !is_known { return .Identifier }
+    known.kind
+}
+
+priv fn kind_of_word(word: [u8]) -> Token.Kind {
+    word_kind(padded(word), std.num.min(word.len(), SPELLING))
+}
+
+// https://tc39.es/ecma262/#prod-ReservedWord without `await` and `yield`, which depend on the context.
+priv fn is_reserved(kind: Token.Kind) -> bool {
+    kind is .Break | .Case | .Catch | .Class | .Const | .Continue | .Debugger | .Default | .Delete | .Do | .Else | .Enum
+        | .Export | .Extends | .False | .Finally | .For | .Function | .If | .Import | .In | .Instanceof | .New | .Null
+        | .Return | .Super | .Switch | .This | .Throw | .True | .Try | .Typeof | .Var | .Void | .While | .With
+}
+
+// https://tc39.es/ecma262/#sec-keywords-and-reserved-words, "must not contain escapes"
+priv fn escaped_kind(kind: Token.Kind) -> Token.Kind {
+    if is_eval_or_arguments(kind) { return kind }
+    if is_reserved(kind) { .EscapedKeyword } else { .Identifier }
+}
+
+// Both are names: strict code may read them, but not make or change them.
+priv fn is_eval_or_arguments(kind: Token.Kind) -> bool {
+    kind is .Eval | .Arguments
+}
+
+// https://tc39.es/ecma262/#prod-ReservedWord, the note on strict mode.
+priv fn is_strict_reserved(kind: Token.Kind) -> bool {
+    kind is .Implements | .Interface | .Let | .Package | .Private | .Protected | .Public | .Static | .Yield
+}

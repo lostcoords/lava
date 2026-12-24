@@ -1,0 +1,154 @@
+namespace lava
+
+// `Default` is the declaration of `export default`, which needs no name.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum FunctionForm { Declaration, Default, Expression }
+
+@inline
+priv fn function_kind(is_async: bool, is_generator: bool) -> FunctionKind {
+    if is_async && is_generator { return .AsyncGenerator }
+    if is_async { return .Async }
+    if is_generator { .Generator } else { .Normal }
+}
+
+@inline
+priv fn context_of(kind: FunctionKind, is_strict: bool) -> Context {
+    Context {
+        has_await: kind is .Async | .AsyncGenerator,
+        has_yield: kind is .Generator | .AsyncGenerator,
+        has_return: true,
+        has_new_target: true,
+        is_strict,
+    }
+}
+
+priv fn parse_function(mut parser: Parser, form: FunctionForm) -> NodeId fails { Error } {
+    let start = parser.token.start
+    parse_function_from(mut parser, start, false, form)?
+}
+
+// At `function`. `start` is that of `async` when there is one.
+priv fn parse_function_from(
+    mut parser: Parser,
+    start: u32,
+    is_async: bool,
+    form: FunctionForm,
+) -> NodeId fails { Error } {
+    advance(mut parser)?
+    let kind = function_kind(is_async, eat(mut parser, .Star)?)
+    let head = parser.token.start
+    let name: Option<NodeId> = .None
+    if !(parser.token.kind is .LeftParen | .Less) || form == .Declaration {
+        name = .Some(parse_function_name(mut parser, kind, form)?)
+    }
+    let (signature, body) = parse_function_rest(mut parser, kind, head, context_of(kind, parser.context.is_strict))?
+    if form != .Expression { parser.declares = true }
+    let .Some(body) = body else { return end_overload(mut parser, start, name, signature, form)? }
+    let data: Node.Data = if form == .Expression {
+        .FunctionExpression { name, signature, body }
+    } else {
+        .FunctionDeclaration { name, signature, body }
+    }
+    finish(mut parser, start, data)
+}
+
+// The name of an expression belongs to the function, that of a declaration to the code around it.
+priv fn parse_function_name(mut parser: Parser, kind: FunctionKind, form: FunctionForm) -> NodeId fails { Error } {
+    if form != .Expression { return parse_name(mut parser, .Binding)? }
+    let outer = parser.context
+    let last_await_name = parser.last_await_name
+    parser.context = context_of(kind, outer.is_strict)
+    let name = parse_name(mut parser, .Binding)?
+    parser.context = outer
+    parser.last_await_name = last_await_name
+    name
+}
+
+// A body is only missing in TypeScript. `head` is where the name or, without one, the parameters start.
+priv fn parse_function_rest(
+    mut parser: Parser,
+    kind: FunctionKind,
+    head: u32,
+    context: Context,
+) -> (NodeId, Option<NodeId>) fails { Error } {
+    let outer = parser.context
+    let last_suspension = parser.last_suspension
+    let last_await_name = parser.last_await_name
+    parser.last_suspension = .None
+    parser.context = context
+    let signature = parse_signature(mut parser, kind, .Colon)?
+    // https://tc39.es/ecma262/#sec-generator-function-definitions-static-semantics-early-errors
+    if parser.last_suspension is .Some(at) { fail Error { at, kind: .SuspensionInParameters } }
+    let body: Option<NodeId> = .None
+    if parser.is_typescript && parser.token.kind != .LeftBrace && may_end(parser) {
+        end_statement(mut parser)?
+    } else {
+        if parser.is_ambient { fail Error { at: parser.token.start, kind: .BodyInAmbient } }
+        body = .Some(parse_function_body(mut parser, signature, head)?)
+    }
+    parser.context = outer
+    parser.last_suspension = last_suspension
+    parser.last_await_name = last_await_name
+    (signature, body)
+}
+
+// `sign` is what stands before the type that it returns.
+priv fn parse_signature(mut parser: Parser, kind: FunctionKind, sign: Token.Kind) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    if parser.token.kind == .Less && parser.is_typescript {
+        if parse_type_parameters(mut parser)? is .Some(generics) { parser.pending.push(generics) }
+    }
+    expect(mut parser, .LeftParen)?
+    while parser.token.kind != .RightParen {
+        let is_rest = parser.token.kind == .Ellipsis
+        let item = if parser.is_typescript {
+            parse_parameter(mut parser)?
+        } else if is_rest {
+            parse_rest(mut parser)?
+        } else {
+            parse_binding_item(mut parser)?
+        }
+        parser.pending.push(item)
+        if is_rest && parser.is_ambient && eat(mut parser, .Comma)? { break }
+        if is_rest || parser.token.kind == .RightParen { break }
+        expect(mut parser, .Comma)?
+    }
+    expect(mut parser, .RightParen)?
+    let parameters = close_list(mut parser.tree, mut parser.pending, from)
+    let returns: Option<NodeId> = .None
+    if parser.is_typescript {
+        check_parameters(parser.tree, parameters)?
+        if parser.token.kind == sign { returns = .Some(parse_return_type(mut parser)?) }
+    }
+    finish(mut parser, start, .Signature { parameters, returns, kind })
+}
+
+priv fn parse_function_body(mut parser: Parser, signature: NodeId, head: u32) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let from = parser.pending.len()
+    let base = parser.labels.base
+    let declares = parser.declares
+    parser.labels.base = parser.labels.open.len()
+    expect(mut parser, .LeftBrace)?
+    if parser.token.kind == .StringLiteral {
+        parse_directives(mut parser, head, is_simple(parser.tree, signature))?
+    }
+    let body = parse_statements(mut parser, from)?
+    parser.labels.base = base
+    parser.declares = declares
+    advance(mut parser)?
+    finish(mut parser, start, .FunctionBody { body, is_strict: parser.context.is_strict })
+}
+
+// The name `async` when no function follows on its line.
+priv fn parse_async_statement(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    advance(mut parser)?
+    if parser.token.kind == .Function && !parser.token.after_line_break {
+        return parse_function_from(mut parser, word.start, true, .Declaration)?
+    }
+    let expression = parse_after_async(mut parser, word, .Sequence, .Nothing)?
+    end_expression(mut parser, word.start, expression)?
+}

@@ -1,0 +1,7 @@
+import type A from "a"; import type { B, C as D } from "b"; import type * as E from "c"; import { type F, type G as H, type as I, type, type as as, type as as J } from "d"; import type from "e"; import type, { K } from "f"; import L, { type M } from "g";
+import type from_ from "h"; import type from from "i"; import N = require("j"); import type O = require("k"); import P = Q.R.S; import T = U; export import V = W.X; import type = require("l"); import { type default as Y, type "m" as Z } from "n"
+export type { A, B as AA }; export type { C } from "o"; export type * from "p"; export type * as AB from "q"; export { type D, type E as AC, type as AD, type }; export { type F as default, type as as as_ } from "r";
+export type AE = A; export interface AF { } export declare const a: A, b; export declare function c(): void; export declare class d { } export abstract class e { } export enum f { } export const enum g { } export namespace h { } export declare namespace i { } export declare enum j { }
+export default interface AG { } export default abstract class { } export function k(): void; export function k(a?) { } export async function l<T>(a: T): Promise<T> { }
+export const m = a as A, n: B = c!; export type AH<T> = T; export declare abstract class o { } export declare type AI = A; export module p { } export let q!: A;
+@r abstract class s { } @r export abstract class t { } export @r abstract class u { } export default a as B; await a!; type.b; import.meta as A; await using v: A = b;

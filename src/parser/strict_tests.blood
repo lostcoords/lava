@@ -1,0 +1,122 @@
+namespace lava
+
+test "strict code refuses what is only right in sloppy code" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("\"use strict\"; var let", 18, .StrictMode),
+        ("\"use strict\"; a = static", 18, .StrictMode),
+        ("\"use strict\"; package: a", 14, .StrictMode),
+        ("\"use strict\"; var eval", 18, .StrictMode),
+        ("\"use strict\"; arguments = 1", 14, .StrictMode),
+        ("\"use strict\"; eval++", 14, .StrictMode),
+        ("\"use strict\"; [eval] = a", 15, .StrictMode),
+        ("\"use strict\"; ({ a: arguments } = b)", 20, .StrictMode),
+        ("\"use strict\"; ({ eval } = b)", 17, .StrictMode),
+        ("\"use strict\"; eval => a", 14, .StrictMode),
+        ("\"use strict\"; (a, eval) => b", 18, .StrictMode),
+        ("\"use strict\"; 010", 14, .StrictMode),
+        ("\"use strict\"; 08", 14, .StrictMode),
+        ("\"use strict\"; '\\1'", 14, .StrictMode),
+        ("\"use strict\"; '\\08'", 14, .StrictMode),
+        ("\"use strict\"; '\\8'", 14, .StrictMode),
+        ("\"use strict\"; ({ 010: a })", 17, .StrictMode),
+        ("\"use strict\"; with (a) b", 14, .StrictMode),
+        ("\"use strict\"; delete a", 21, .StrictMode),
+        ("\"use strict\"; delete ((a))", 23, .StrictMode),
+        ("\"use strict\"; if (a) function b() { }", 21, .StrictMode),
+        ("\"use strict\"; function f() { with (a) b }", 29, .StrictMode),
+        ("\"use strict\"; a: function b() { }", 17, .StrictMode),
+        ("\"use strict\"; f() = 1", 14, .StrictMode),
+        ("\"use strict\"; f()++", 14, .StrictMode),
+        ("\"use strict\"; for (f() in a) b", 19, .StrictMode),
+        ("\"use strict\"; for (var a = 1 in b) c", 19, .StrictMode),
+        ("\"use strict\"; l\\u0065t", 14, .StrictMode),
+        ("\"use strict\"; var ev\\u0061l", 18, .StrictMode),
+        ("\"\\1\"; \"use strict\"", 0, .StrictMode),
+        ("'use strict'; with (a) b", 14, .StrictMode),
+        ("function f() { \"use strict\"; 010 }", 29, .StrictMode),
+        ("'use strict'; () => { with (a) b }", 22, .StrictMode),
+        ("'use strict'; (function eval() { })", 24, .StrictMode),
+        ("function eval() { \"use strict\" }", 9, .StrictMode),
+        ("function f(eval) { \"use strict\" }", 11, .StrictMode),
+        ("function static() { \"use strict\" }", 9, .StrictMode),
+        ("(function eval() { \"use strict\" })", 10, .StrictMode),
+        ("eval => { \"use strict\" }", 0, .StrictMode),
+        ("(a, let) => { \"use strict\" }", 4, .StrictMode),
+        ("({ a(eval) { \"use strict\" } })", 5, .StrictMode),
+        ("({ set a(eval) { \"use strict\" } })", 9, .StrictMode),
+        ("function f(a = 1) { \"use strict\" }", 20, .DirectiveNeedsPlainParameters),
+        ("function f([a]) { \"use strict\" }", 18, .DirectiveNeedsPlainParameters),
+        ("(...a) => { \"use strict\" }", 12, .DirectiveNeedsPlainParameters),
+        ("\"use strict\"; function f(a = 1) { \"use strict\" }", 34, .DirectiveNeedsPlainParameters),
+        ("class let { }", 6, .StrictMode),
+        ("class A extends static { }", 16, .StrictMode),
+        ("class A { a() { with (b) c } }", 16, .StrictMode),
+        ("class A { a = 010 }", 14, .StrictMode),
+        ("function f() { \"a\"; \"use strict\"; 010 }", 34, .StrictMode),
+    ]
+    assert wrong_errors(cases) == ""
+}
+
+test "sloppy code has its limits too" {
+    let cases: Vec<(str, u32, Error.Kind)> = [
+        ("f() &&= 1", 0, .InvalidTarget),
+        ("[f()] = 1", 1, .InvalidTarget),
+        ("f() => a", 4, .UnexpectedToken),
+        ("for (let a = 1 in b) c", 15, .UnexpectedToken),
+        ("for (var [a] = 1 in b) c", 17, .UnexpectedToken),
+        ("for (var a = 1, b in c) d", 18, .UnexpectedToken),
+        ("class A { #a; b() { delete this.#a } }", 32, .DeletedPrivateName),
+        ("function* f() { yi\\u0065ld }", 16, .ReservedName),
+        ("async function f() { aw\\u0061it }", 21, .ReservedName),
+    ]
+    assert wrong_errors(cases) == ""
+}
+
+test "sloppy code and what strict code allows" {
+    let sources: Vec<str> = [
+        "with (a) b",
+        "010; 08; '\\1'",
+        "delete a",
+        "f() = 1",
+        "f() += 1; ++f(); f()--",
+        "for (f() of a) b",
+        "for (var a = 1 in b) c",
+        "var eval, arguments, let, static, yield",
+        "l\\u0065t",
+        "eval => a",
+        "function f() { \"use strict\" } 010",
+        "function f() { \"use strict\" } with (a) b",
+        "function eval() { }",
+        "function f(eval) { a; \"use strict\" }",
+        "(\"use strict\"); 010",
+        "\"use str\\u0069ct\"; 010",
+        "function f(a, b) { \"use strict\"; a = eval; b = arguments }",
+        "\"use strict\"; eval(a); arguments.b = 1; arguments[c]++",
+        "\"use strict\"; ({ eval: a, static: b, let: 1 }).let",
+        "\"use strict\"; delete a.b; delete a?.b; delete (a, b)",
+        "\"use strict\"; '\\0'; 0; 0.5; 0o10",
+        "class A { } 010",
+        "function f() { 010 } function g() { \"use strict\" }",
+        "010; function f() { \"use strict\" }",
+        "(010, function () { \"use strict\" })",
+    ]
+    assert refused_sources(sources, .Script) == ""
+}
+
+test "a parameter of an arrow may be named let inside a declaration of let or const" {
+    let accepted: Vec<str> = [
+        "const a = (...let) => 1",
+        "let a = (...[let]) => 1",
+        "const { a = (...{ let }) => 1 } = { }",
+        "const { [(...let) => 1]: a } = { }",
+        "const a = (let) => 1",
+        "for (let a = (...let) => 1; ;) b",
+    ]
+    assert refused_sources(accepted, .Script) == ""
+    let refused: Vec<str> = [
+        "let a = (...b) => 1, let = 1",
+        "const [a = (...let) => 1, let] = b",
+        "let a = (...b) => { let let }",
+    ]
+    for source in refused { assert error_of(source, .Script) is .Some(_) }
+}

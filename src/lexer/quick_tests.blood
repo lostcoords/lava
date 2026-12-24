@@ -1,0 +1,87 @@
+namespace lava
+
+priv const QUICK_PIECES: [str; 42] = [
+    "a", "if", "instanceof", "constructor", "é", "\\u0061", "0", "12", "1.5", "0x1F", "'s'", "\"a\\\"b\"", "`t`", "#p",
+    "+", "=", "===", ">", "?.", "...", "(", ")", "{", "}", ";", ".", "-", "--", "<", "/", "/=", "@", "//c\n", "//\r\n",
+    "/*c*/", "/*\n*/", "/**/", "\u{A0}", "\u{2028}", "_$", "<!--", "-->",
+]
+
+priv fn quick_sources(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(160) {
+        match t.pick(8) {
+            0 => for _ in 0..t.pick(75) { s.push("w") },
+            1 => for _ in 0..t.pick(75) { s.push(" ") },
+            2 => s.push(["\n", "\r\n", "\r", "\t", "\n\n  \n", " \n", "\x0B"][t.pick(7)]),
+            3 => s.push(" "),
+            _ => s.push(QUICK_PIECES[t.pick(42)]),
+        }
+    }
+    s
+}
+
+priv fn token_line(token: Token) -> str {
+    "${token.start} ${token.end} ${token.kind.name()} ${token.after_line_break} ${token.needs_decoding}\n"
+}
+
+priv fn lex_by_scans(source: [u8]) -> str {
+    let lines: str = ""
+    let comments: Vec<Comment> = []
+    let at: u64 = 0
+    try {
+        loop {
+            let trivia = skip_trivia(source, .Script, at, mut comments)?
+            if trivia.end >= source.len() { break }
+            let scanned = scan_token(source, trivia.end)?
+            lines.push(token_line(token_of(trivia.end, scanned, trivia.has_line_break)))
+            at = scanned.end.to_u64()
+        }
+    } catch { Error { at, kind } => lines.push("$kind at $at") }
+    "$lines${comments.len()} comments"
+}
+
+priv fn lex_by_blocks(source: [u8]) -> str {
+    let lines: str = ""
+    let lexer = Lexer.new(source, .Script)
+    try {
+        loop {
+            let token = lexer.next()?
+            if token.kind == .End { break }
+            lines.push(token_line(token))
+        }
+    } catch { Error { at, kind } => lines.push("$kind at $at") }
+    "$lines${lexer.comments.len()} comments"
+}
+
+test "blocks give the tokens of the plain scans" (seed: u64) {
+    verify.compare<str, str>(
+        .{ name: "blocks", seed, trials: 500 },
+        { mut t: std.Tape => quick_sources(mut t) },
+        { s: str => { let b = std.bytes.of_str(s); lex_by_blocks(b.view_of()) } },
+        { s: str => { let b = std.bytes.of_str(s); lex_by_scans(b.view_of()) } },
+    )
+}
+
+test "a line break inside a template is not one before the next token" {
+    for edge in 1..4 {
+        let inside = "${std.text.repeat("a", 62)}\n${std.text.repeat("b", edge * 64 - 1)}"
+        let source = "`$inside`;${std.text.repeat(";", 300)}"
+        let bytes = std.bytes.of_str(source)
+        let lexer = Lexer.new(bytes.view_of(), .Script)
+        assert lexer.next()?.kind == .TemplateLiteral
+        let token = lexer.next()?
+        assert token.start.to_u64() == (edge + 1) * 64
+        assert !token.after_line_break
+    }
+}
+
+test "the bits of a block follow the rules of every byte" {
+    for c in 0..256 {
+        let block = [c.to_u8(); 64]
+        let bits = bits_of(block, 0)
+        let is_ascii = c < 0x80
+        assert (bits.word == std.u64.MAX) == WORD_BYTES.contains(c.to_u8())
+        assert (bits.space == std.u64.MAX) == (is_ascii && (is_space(c.to_u32()) || line_break_len(block, 0) > 0))
+        assert (bits.line_break == std.u64.MAX) == (is_ascii && line_break_len(block, 0) > 0)
+    }
+}

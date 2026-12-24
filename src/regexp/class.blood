@@ -1,0 +1,157 @@
+namespace lava
+
+// At `[`.
+priv fn parse_pattern_class(mut parser: PatternParser) -> PieceId fails { Error } {
+    let start = parser.at
+    parser.at += 1
+    let is_negative = skip(mut parser, '^')
+    let from = parser.pending.len()
+    if parser.mode == .Sets { return parse_set(mut parser, start, from, is_negative)? }
+    while !skip(mut parser, ']') { parse_class_range(mut parser, start)? }
+    let items = close_pieces(mut parser, from)
+    add_piece(mut parser, start, .Class { items, operation: .Union, is_negative, has_strings: false })
+}
+
+// https://tc39.es/ecma262/#prod-NonemptyClassRanges
+priv fn parse_class_range(mut parser: PatternParser, class: u64) fails { Error } {
+    let start = unit_start(parser)
+    let first = parse_class_atom(mut parser, class)?
+    let is_range = peek(parser) == '-' && peek_at(parser, 1) != ']' && parser.at + 1 < parser.end
+    if !is_range { return push_piece(mut parser, start, first) }
+    let first_end = parser.at
+    parser.at += 1
+    let second = unit_start(parser)
+    let last = parse_class_atom(mut parser, class)?
+    if first is .Character { value: low } && last is .Character { value: high } {
+        if low > high { fail pattern_error(.RangeOutOfOrder, start) }
+        return push_piece(mut parser, start, .Range { first: low, last: high })
+    }
+    // https://tc39.es/ecma262/#sec-patterns-static-semantics-early-errors-annexb: `[\d-a]` is three items.
+    if parser.mode != .Plain { fail pattern_error(.InvalidRange, start) }
+    let end = parser.at
+    parser.at = first_end
+    push_piece(mut parser, start, first)
+    parser.at = first_end + 1
+    push_piece(mut parser, first_end, .Character { value: '-' })
+    parser.at = end
+    push_piece(mut parser, second, last)
+}
+
+priv fn parse_class_atom(mut parser: PatternParser, class: u64) -> Piece.Data fails { Error } {
+    if is_done(parser) { fail pattern_error(.UnterminatedClass, class) }
+    if peek(parser) == '\\' { return parse_escape(mut parser, .Class)? }
+    .Character { value: take_unit(mut parser) }
+}
+
+// https://tc39.es/ecma262/#prod-ClassSetExpression, after `[` and `^`.
+priv fn parse_set(mut parser: PatternParser, start: u64, from: u64, is_negative: bool) -> PieceId fails { Error } {
+    if parser.depth == MAX_DEPTH { fail error_at(.TooDeep, parser.at) }
+    parser.depth += 1
+    let operation: SetOperation = .Union
+    let has_strings = false
+    let count: u64 = 0
+    while !skip(mut parser, ']') {
+        if is_done(parser) { fail pattern_error(.UnterminatedClass, start) }
+        let next: SetOperation = match peek(parser) {
+            '&' if peek_at(parser, 1) == '&' => .Intersection,
+            '-' if peek_at(parser, 1) == '-' => .Subtraction,
+            _ => .Union,
+        }
+        // One operation in a class, and an operand before it.
+        let is_right = if count == 0 { next == .Union } else { count == 1 || next == operation }
+        if !is_right { fail pattern_error(.InvalidSetOperation, parser.at) }
+        if next != .Union {
+            parser.at += 2
+            if peek(parser) == '&' && next == .Intersection {
+                fail pattern_error(.InvalidSetOperation, parser.at)
+            }
+        }
+        if count > 0 { operation = next }
+        let is_range_before = next != .Union && count == 1
+            && parser.pattern.piece(parser.pending[from]).data is .Range { .. }
+        if is_range_before { fail pattern_error(.InvalidSetOperation, parser.at) }
+        let holds = parse_operand(mut parser, start, next == .Union)?
+        has_strings = match next {
+            .Union => has_strings || holds,
+            .Intersection => has_strings && holds,
+            .Subtraction => has_strings,
+        }
+        count += 1
+    }
+    if has_strings && is_negative { fail pattern_error(.NegatedStrings, start) }
+    let items = close_pieces(mut parser, from)
+    parser.depth -= 1
+    add_piece(mut parser, start, .Class { items, operation, is_negative, has_strings })
+}
+
+// Adds one operand, or a range where it may be one. Returns whether it may match more or less than one character.
+priv fn parse_operand(mut parser: PatternParser, class: u64, may_be_range: bool) -> bool fails { Error } {
+    let start = parser.at
+    if peek(parser) == '[' {
+        let nested = parse_pattern_class(mut parser)?
+        parser.pending.push(nested)
+        return parser.pattern.piece(nested).data is .Class { has_strings: true, .. }
+    }
+    if peek(parser) == '\\' && peek_at(parser, 1) == 'q' { return parse_strings(mut parser)? }
+    let first = parse_set_character(mut parser, class)?
+    let is_range = may_be_range && peek(parser) == '-' && peek_at(parser, 1) != '-'
+    if !is_range {
+        push_piece(mut parser, start, first)
+        return first is .Property { has_strings: true, .. }
+    }
+    parser.at += 1
+    let last = parse_set_character(mut parser, class)?
+    let .Character { value: low } = first else { fail pattern_error(.InvalidRange, start) }
+    let .Character { value: high } = last else { fail pattern_error(.InvalidRange, start) }
+    if low > high { fail pattern_error(.RangeOutOfOrder, start) }
+    push_piece(mut parser, start, .Range { first: low, last: high })
+    false
+}
+
+// https://tc39.es/ecma262/#prod-ClassSetCharacter, or a class escape.
+priv fn parse_set_character(mut parser: PatternParser, class: u64) -> Piece.Data fails { Error } {
+    if is_done(parser) { fail pattern_error(.UnterminatedClass, class) }
+    let c = peek(parser)
+    let next = peek_at(parser, 1)
+    if c == '\\' {
+        // https://tc39.es/ecma262/#prod-ClassSetReservedPunctuator
+        let is_punctuator = next is '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~'
+        if !is_punctuator { return parse_escape(mut parser, .Class)? }
+        parser.at += 2
+        return .Character { value: next.to_u32() }
+    }
+    // https://tc39.es/ecma262/#prod-ClassSetSyntaxCharacter
+    let is_syntax = c is '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '|'
+    // https://tc39.es/ecma262/#prod-ClassSetReservedDoublePunctuator
+    let is_double = c == next && c is '&' | '!' | '#' | '$' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>'
+        | '?' | '@' | '^' | '`' | '~'
+    if is_syntax || is_double { fail pattern_error(.UnescapedInSet, parser.at) }
+    .Character { value: take_unit(mut parser) }
+}
+
+// https://tc39.es/ecma262/#prod-ClassStringDisjunction, at `\q`.
+priv fn parse_strings(mut parser: PatternParser) -> bool fails { Error } {
+    let start = parser.at
+    parser.at += 2
+    if !skip(mut parser, '{') { fail pattern_error(.InvalidEscape, start) }
+    let from = parser.pending.len()
+    let has_strings = false
+    loop {
+        let string = parser.at
+        let first = parser.pending.len()
+        while peek(parser) != '|' && peek(parser) != '}' {
+            let at = parser.at
+            let data = parse_set_character(mut parser, start)?
+            if !(data is .Character { .. }) { fail pattern_error(.InvalidEscape, at) }
+            push_piece(mut parser, at, data)
+        }
+        has_strings = has_strings || parser.pending.len() - first != 1
+        let characters = close_pieces(mut parser, first)
+        push_piece(mut parser, string, .String { characters })
+        if skip(mut parser, '}') { break }
+        parser.at += 1
+    }
+    let strings = close_pieces(mut parser, from)
+    push_piece(mut parser, start, .Strings { strings })
+    has_strings
+}

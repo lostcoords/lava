@@ -1,0 +1,134 @@
+namespace lava
+
+test "a name of a type finds the nearest type, and one of a value the nearest value" {
+    let cases: Vec<(str, str)> = [
+        ("type /*d*/A = B; let a: /*r*/A", "type_alias"),
+        ("let A; let a: /*r*/A", ""),
+        ("type A = B; /*r*/A", ""),
+        ("interface /*d*/A { } { let A; let a: /*r*/A }", "interface"),
+        ("let /*d*/a; { type a = B; /*r*/a }", "let"),
+        ("class /*d*/A { } let a: /*r*/A", "class"),
+        ("enum /*d*/A { } let a: /*r*/A", "enum"),
+        ("import { /*d*/A } from 'a'; let b: /*r*/A", "import"),
+        ("import type /*d*/A from 'a'; let b: /*r*/A.B", "import"),
+        ("function f</*d*/T>(a: /*r*/T) { }", "type_parameter"),
+        ("class A</*d*/T> { a: /*r*/T }", "type_parameter"),
+        ("interface A</*d*/T> { a: /*r*/T }", "type_parameter"),
+        ("type A</*d*/T> = /*r*/T", "type_parameter"),
+        ("type A<T> = B; let a: /*r*/T", ""),
+        ("type A = { [/*d*/K in B]: /*r*/K }", "type_parameter"),
+        ("type A = B extends (a: infer /*d*/U) => C ? /*r*/U : D", "type_parameter"),
+        ("type A = B extends infer U ? C : /*r*/U", ""),
+        ("type A = /*r*/U extends infer U ? C : D", ""),
+        ("let /*d*/a; type A = typeof /*r*/a.b", "let"),
+        ("function f(/*d*/a): /*r*/a is B { }", "parameter"),
+        ("type A = (/*d*/a: B) => typeof /*r*/a", "parameter"),
+        ("declare function f(/*d*/a: B): typeof /*r*/a", "parameter"),
+        ("try { } catch ({ /*d*/a }: unknown) { /*r*/a }", "catch_parameter"),
+        ("let a: /*r*/Promise<B>", ""),
+    ]
+    assert wrong_meanings(cases, .Module, .TypeScript) == ""
+}
+
+test "a namespace and an enum see what their other bodies export" {
+    let cases: Vec<(str, str)> = [
+        ("namespace /*d*/A { } let a: /*r*/A.B", "namespace"),
+        ("namespace A { export let /*d*/a } namespace A { /*r*/a }", "let"),
+        ("namespace A { let a } namespace A { /*r*/a }", ""),
+        ("enum A { /*d*/a } enum A { b = /*r*/a }", "enum_member"),
+        ("enum A { /*d*/a, b = /*r*/a }", "enum_member"),
+        ("enum A { a } namespace A { /*r*/a }", ""),
+        ("declare namespace A { let /*d*/a } declare namespace A { let b: typeof /*r*/a }", "let"),
+        ("let a; namespace A { export let /*d*/a } namespace A { { /*r*/a } }", "let"),
+        ("namespace A { export let a } namespace A { let /*d*/a; /*r*/a }", "let"),
+        ("namespace A.B { export let /*d*/a } namespace A.B { /*r*/a }", "let"),
+        ("type /*d*/A = B; export type { /*r*/A }", "type_alias"),
+        ("let /*d*/a; export { type /*r*/a }", "let"),
+        ("namespace A { export type /*d*/a = B } namespace A { export let a; let b: /*r*/a }", "type_alias"),
+        ("namespace A { let b: /*r*/a } namespace A { export type /*d*/a = B } namespace A { export let a }",
+            "type_alias"),
+        ("declare namespace A { let /*d*/a; declare let b } declare namespace A { let c: typeof /*r*/a }", "let"),
+    ]
+    assert wrong_meanings(cases, .Module, .TypeScript) == ""
+}
+
+test "declarations merge as TypeScript lets them" {
+    let right: Vec<str> = [
+        "interface A { } interface A { }",
+        "interface A { } let A",
+        "interface A { } class A { }",
+        "type A = B; let A",
+        "function a(): B; function a() { }",
+        "function a() { } namespace a { let b }",
+        "class A { } namespace A { let b }",
+        "enum A { } enum A { }",
+        "enum A { } namespace A { let b }",
+        "const enum A { } const enum A { }",
+        "namespace A { type B = C } let A",
+        "import { A } from 'a'; interface A { }",
+        "declare class A { } declare function A(): B",
+        "type A = B extends [infer C, infer C] ? C : D",
+        "export type A = B; let A; export { A as C }",
+        "{ type A = B } type A = B",
+        "export interface A { } export let A",
+        "export default function f(): A; export default function f() { }",
+        "try { } catch (a) { type a = B }",
+        "function f({ a }: B) { interface a { } }",
+        "namespace A { export { b } }",
+        "export type A = B; export * as A from 'a'",
+    ]
+    let refused: Vec<(str, u32, Error.Kind)> = [
+        ("type A = B; type A = C", 17, .DuplicateName),
+        ("interface A { } type A = B", 21, .DuplicateName),
+        ("class A { } class A { }", 18, .DuplicateName),
+        ("enum A { } const enum A { }", 22, .DuplicateName),
+        ("function a() { } function a() { }", 26, .DuplicateName),
+        ("class A { } function A() { }", 21, .DuplicateName),
+        ("let a; namespace a { let b }", 17, .DuplicateName),
+        ("type A<B, B> = C", 10, .DuplicateName),
+        ("enum A { a, a }", 12, .DuplicateName),
+        ("let a; let a", 11, .DuplicateName),
+        ("export let a; export { a }", 23, .DuplicateExport),
+        ("export default 1; export default 2", 18, .DuplicateExport),
+        ("export { a }", 9, .UndeclaredExport),
+        ("let a; export { a as default }; export default 1", 32, .DuplicateExport),
+        ("function f<A>({ a }: B) { class A { } }", 32, .DuplicateName),
+    ]
+    let wrong: Vec<str> = []
+    for source in right {
+        if typed_scope_error(source) is .Some(error) { wrong.push("$source: ${shown(.Some(error))}") }
+    }
+    for (source, at, kind) in refused {
+        let got = shown(typed_scope_error(source))
+        let want = shown(.Some(Error { at, kind }))
+        if got != want { wrong.push("$source: got $got, want $want") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+priv fn typed_scope_error(source: str) -> Option<Error> {
+    scope_error(source, Options { goal: .Module, dialect: .TypeScript }, [])
+}
+
+test "a reference says what it asks for" {
+    let text = "a; let b: c; let d: e.f; type g = typeof h; export { i }; import j = k.l; import m = n; let i"
+    let source = std.bytes.of_str(text)
+    let tree = parse(source, Options { goal: .Module, dialect: .TypeScript })?
+    let found = analyze(tree)?
+    let words: Vec<str> = []
+    for i in 0..found.references().len() {
+        let id: ReferenceId = std.arena.Ordinal.of(found.references().len() - 1 - i)
+        let asked = found.meanings_of(id)
+        let word = if asked == Meanings.VALUE {
+            "value"
+        } else if asked == Meanings.TYPE {
+            "type"
+        } else if asked == Meanings.NAMESPACE {
+            "namespace"
+        } else {
+            "all"
+        }
+        words.push("${std.text.from_utf8_lossy(tree.text(found.reference(id).node) ?? b"")} $word")
+    }
+    assert std.text.join(words, ", ") == "a value, c type, e namespace, h value, i all, k namespace, n namespace"
+}

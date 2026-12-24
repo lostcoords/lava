@@ -1,0 +1,192 @@
+namespace lava
+
+// After `import`: one of types only, or `import a = b`. None when it is as in JavaScript.
+priv fn parse_typed_import(mut parser: Parser, start: u32) -> Option<NodeId> fails { Error } {
+    let word = parser.token
+    if !can_name(parser, word.kind) { return .None }
+    let next = byte_after(parser, word.end)?
+    if next == '=' {
+        step(mut parser)?
+        return .Some(end_import_equals(mut parser, start, word, false)?)
+    }
+    if word.kind != .Type { return .None }
+    let before = checkpoint(parser)
+    step(mut parser)?
+    if !starts_type_import(parser)? {
+        rewind(mut parser, before)
+        return .None
+    }
+    let from = parser.pending.len()
+    let name = parser.token
+    if name.kind == .Star {
+        parse_import_namespace(mut parser)?
+    } else if name.kind == .LeftBrace {
+        parse_import_names(mut parser)?
+    } else {
+        step(mut parser)?
+        if parser.token.kind == .Assign { return .Some(end_import_equals(mut parser, start, name, true)?) }
+        let local = add_name(mut parser, name, .Binding)?
+        let specifier = push_node(mut parser.tree, name.start, name.end, .ImportDefault { local })
+        parser.pending.push(specifier)
+    }
+    parser.tree.has_module_syntax = true
+    expect(mut parser, .From)?
+    let specifiers = close_list(mut parser.tree, mut parser.pending, from)
+    let source = parse_module_source(mut parser)?
+    end_statement(mut parser)?
+    .Some(finish(mut parser, start, .Import { specifiers, source, phase: .Evaluation, is_type: true }))
+}
+
+// After `import type`, when a clause of types follows: whether `type` is not the name that is imported.
+priv fn starts_type_import(parser: Parser) -> bool fails { Error } {
+    if parser.token.kind is .LeftBrace | .Star { return true }
+    if !can_name(parser, parser.token.kind) { return false }
+    if parser.token.kind != .From { return true }
+    // `import type from "a"` imports the name `type`, `import type from from "a"` and `import type from = a` do not.
+    let next = byte_after(parser, parser.token.end)?
+    next == '=' || next == 'f'
+}
+
+// At the `=` of `import a = b.c` and `import a = require("b")`.
+priv fn end_import_equals(mut parser: Parser, start: u32, word: Token, is_type: bool) -> NodeId fails { Error } {
+    let local = add_name(mut parser, word, .Binding)?
+    parser.declares = true
+    expect(mut parser, .Assign)?
+    let first = parser.token.start
+    let is_module = parser.token.kind == .Require && byte_after(parser, parser.token.end)? == '('
+    let target = if is_module {
+        step(mut parser)?
+        step(mut parser)?
+        if parser.token.kind != .StringLiteral { fail expected(parser, .StringLiteral) }
+        let source = parse_string(mut parser)?
+        expect(mut parser, .RightParen)?
+        parser.tree.has_module_syntax = true
+        finish(mut parser, first, .ExternalModule { source })
+    } else {
+        if is_type { fail Error { at: start, kind: .TypeOnlyAlias } }
+        let name = parse_name(mut parser, .Reference)?
+        while parser.token.kind == .Dot {
+            step(mut parser)?
+            if !can_name(parser, parser.token.kind) { fail unexpected(parser) }
+            let property = leaf(mut parser, .Name { has_escape: parser.token.needs_decoding })?
+            name = finish(mut parser, first, .Member { object: name, property, is_optional: false })
+        }
+        name
+    }
+    end_statement(mut parser)?
+    finish(mut parser, start, .ImportEquals { local, target, is_type })
+}
+
+// The words of `type a`, `type as as b` and what they can be read as.
+@derive(Copy)
+priv struct Specifier {
+    is_type: bool = false,
+    first: Token,
+    // After `as`, or the first again.
+    second: Token,
+    has_as: bool = false,
+}
+
+// `parseImportOrExportSpecifier`: `type` and `as` may each be a word or a name.
+priv fn parse_type_specifier(mut parser: Parser) -> Specifier fails { Error } {
+    let type = parser.token
+    step(mut parser)?
+    if parser.token.kind == .As {
+        let as = parser.token
+        step(mut parser)?
+        if parser.token.kind == .As {
+            let next = parser.token
+            step(mut parser)?
+            if at_export_name(parser) {
+                let last = take_token(mut parser)?
+                return Specifier { is_type: true, first: as, second: last, has_as: true }
+            }
+            return Specifier { first: type, second: next, has_as: true }
+        }
+        if at_export_name(parser) {
+            let last = take_token(mut parser)?
+            return Specifier { first: type, second: last, has_as: true }
+        }
+        return Specifier { is_type: true, first: as, second: as }
+    }
+    if !at_export_name(parser) { return Specifier { first: type, second: type } }
+    let first = take_token(mut parser)?
+    if parser.token.kind != .As { return Specifier { is_type: true, first, second: first } }
+    step(mut parser)?
+    if !at_export_name(parser) { fail unexpected(parser) }
+    let second = take_token(mut parser)?
+    Specifier { is_type: true, first, second, has_as: true }
+}
+
+// `{ type a }`, at `type`.
+priv fn parse_typed_import_name(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let names = parse_type_specifier(mut parser)?
+    let imported = add_export_name(mut parser, names.first)?
+    if !names.has_as && names.first.kind == .StringLiteral { fail unexpected(parser) }
+    let local = add_name(mut parser, names.second, .Binding)?
+    finish(mut parser, start, .ImportSpecifier { imported, local, is_type: names.is_type })
+}
+
+priv fn parse_typed_export_name(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let names = parse_type_specifier(mut parser)?
+    let local = add_export_name(mut parser, names.first)?
+    let exported = add_export_name(mut parser, names.second)?
+    finish(mut parser, start, .ExportSpecifier { local, exported, is_type: names.is_type })
+}
+
+// What only TypeScript has after `export`, or none.
+priv fn parse_typed_export(mut parser: Parser, start: u32) -> Option<NodeId> fails { Error } {
+    match parser.token.kind {
+        .Assign => {
+            step(mut parser)?
+            let value = parse_expression<Fresh>(mut parser, .Assignment)?
+            end_statement(mut parser)?
+            .Some(finish(mut parser, start, .ExportEquals { value }))
+        },
+        .As => {
+            step(mut parser)?
+            expect(mut parser, .Namespace)?
+            if !can_name(parser, parser.token.kind) { fail unexpected(parser) }
+            let name = leaf(mut parser, .Name { has_escape: parser.token.needs_decoding })?
+            end_statement(mut parser)?
+            .Some(finish(mut parser, start, .ExportNamespace { name }))
+        },
+        .Import => {
+            let declaration = parse_import(mut parser)?
+            let node = parser.tree.node(declaration)
+            if !(node.data is .ImportEquals { .. }) { fail Error { at: node.start, kind: .InvalidExport } }
+            .Some(finish(mut parser, start, .ExportDeclaration { declaration }))
+        },
+        .Type => {
+            let next = byte_after(parser, parser.token.end)?
+            if next != '{' && next != '*' { return .None }
+            step(mut parser)?
+            let is_all = parser.token.kind == .Star
+            if is_all { return .Some(parse_export_all(mut parser, start, true)?) }
+            .Some(parse_export_names(mut parser, start, true)?)
+        },
+        _ => .None,
+    }
+}
+
+// `export default interface A { }` and `export default abstract class { }`.
+priv fn parse_typed_default(mut parser: Parser) -> Option<NodeId> fails { Error } {
+    let word = parser.token
+    let next = byte_after(parser, word.end)?
+    if word.kind == .Interface && starts_word(next) {
+        step(mut parser)?
+        if !parser.token.after_line_break { return .Some(end_interface(mut parser, word.start)?) }
+        let expression = parse_after_name(mut parser, word, .Assignment, .Nothing)?
+        end_statement(mut parser)?
+        return .Some(expression)
+    }
+    if word.kind == .Abstract && next == 'c' && comes_next(mut parser, .Class)? {
+        step(mut parser)?
+        if parser.token.after_line_break { fail unexpected(parser) }
+        let item = parse_class(mut parser, .Default)?
+        return .Some(finish(mut parser, word.start, .Modified { item, modifiers: TypeModifiers { is_abstract: true } }))
+    }
+    .None
+}

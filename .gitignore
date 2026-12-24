@@ -1,0 +1,4 @@
+/target
+/.blood
+/npm/lava.wasm
+/npm/LICENSE

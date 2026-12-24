@@ -1,0 +1,11 @@
+namespace lava
+
+/// The value of a `BigInt` node, or `.None` for any other node. The digits are parsed again on every call.
+pub fn Tree.big_int(tree: Tree, id: NodeId) -> Option<std.bigint.BigInt> {
+    let node = tree.node(id)
+    if !(node.data is .BigInt) { return .None }
+    let digits = [c for c in tree.source[node.start.to_u64()..node.end.to_u64() - 1] if c != '_']
+    // The lexer has accepted it.
+    let text = std.text.from_utf8_lossy(digits)
+    .Some(std.bigint.BigInt.parse(text) catch { std.Malformed { .. } => std.bigint.BigInt.zero() })
+}

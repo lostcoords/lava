@@ -1,0 +1,113 @@
+namespace lava
+
+@repr(u8)
+@derive(Copy, Eq)
+priv enum PrivateKind { Getter, Setter, Other }
+
+@derive(Copy)
+priv struct PrivateMember {
+    at: u32,
+    kind: PrivateKind,
+    is_static: bool,
+}
+
+// A class that ended and declares names: `names` up to `end_name`, for the uses from `first_use` to `end_use`.
+@derive(Copy)
+priv struct PrivateClass {
+    end_name: u32,
+    first_use: u32,
+    end_use: u32,
+}
+
+// Lists that only grow, so that a guess can be taken back. `check_privates` joins them when the source ends.
+priv struct Privates {
+    // How many classes are open, and one more when the code around the source may declare names.
+    depth: u32 = 0,
+    // Where each `#a` of the open classes is declared.
+    declared: Vec<PrivateMember> = [],
+    used: Vec<u32> = [],
+    // Those of the classes that ended, one class after another.
+    names: Vec<u32> = [],
+    classes: Vec<PrivateClass> = [],
+}
+
+priv fn use_private(mut parser: Parser) fails { Error } {
+    if parser.privates.depth == 0 { return refuse(mut parser, parser.token.start, .UndeclaredPrivateName)? }
+    parser.privates.used.push(parser.token.start)
+}
+
+priv fn private_text(source: [u8], at: u32) -> str fails { Error } {
+    let plain = plain_word(source, at.to_u64() + 1)?
+    plain.to_str() catch { std.Malformed { .. } => fail Error { at, kind: .InvalidCharacter } }
+}
+
+// At the end of a class whose names start at `first_declared`, and its uses at `first_use`.
+priv fn end_privates(mut privates: Privates, source: [u8], first_declared: u64, first_use: u64) fails { Error } {
+    if privates.declared.len() == first_declared { return }
+    refuse_repeated(privates.declared[first_declared..], source)?
+    if privates.used.len() > first_use {
+        for i in first_declared..privates.declared.len() { privates.names.push(privates.declared[i].at) }
+        privates.classes.push(PrivateClass {
+            end_name: privates.names.len().to_u32(),
+            first_use: first_use.to_u32(),
+            end_use: privates.used.len().to_u32(),
+        })
+    }
+    privates.declared.truncate(first_declared)
+}
+
+// https://tc39.es/ecma262/#sec-static-semantics-allprivateidentifiersvalid
+// Each use belongs to the innermost class around it that declares its name, or to `outer`. A class comes after those in
+// it, so the uses of a name that no class has yet are a stack, and a class takes its own from the top, each once.
+priv fn check_privates(privates: Privates, source: [u8], outer: Option<[str]>) fails { Error } {
+    if privates.used.len() == 0 { return }
+    // For each name one more than its last open use, and for each use the same for the one before.
+    let last: Map<str, u32> = Map.new()
+    let previous: Vec<u32> = []
+    let is_taken: Vec<bool> = Vec.filled(privates.used.len(), false)
+    let next_name: u64 = 0
+    for class in privates.classes {
+        for i in previous.len()..class.end_use.to_u64() {
+            let name = private_text(source, privates.used[i])?
+            previous.push(last.get_cloned(name) ?? 0)
+            last.insert(name, (i + 1).to_u32())
+        }
+        while next_name < class.end_name.to_u64() {
+            let name = private_text(source, privates.names[next_name])?
+            next_name += 1
+            let open = last.get_cloned(name) ?? continue
+            while open > class.first_use {
+                is_taken[(open - 1).to_u64()] = true
+                open = previous[(open - 1).to_u64()]
+            }
+            last.insert(name, open)
+        }
+    }
+    for i in 0..privates.used.len() {
+        if is_taken[i] { continue }
+        let at = privates.used[i]
+        let name = private_text(source, at)?
+        let is_given = outer is .Some(names) && names.any({ one => one == name })
+        if !is_given { fail Error { at, kind: .UndeclaredPrivateName } }
+    }
+}
+
+// A name is declared once, or once as a getter and once as a setter.
+priv fn refuse_repeated(declared: [PrivateMember], source: [u8]) fails { Error } {
+    let names: Map<str, PrivateMember> = Map.new()
+    for member in declared {
+        let name = private_text(source, member.at)?
+        if names.get_view(name) is .Some(other) {
+            let is_pair = other.is_static == member.is_static && is_accessor_pair(other.kind, member.kind)
+            if !is_pair { fail Error { at: member.at, kind: .DuplicatePrivateName } }
+            // Both are there now, so a third is one too many.
+            names.insert(name, PrivateMember { kind: .Other, ..member })
+        } else {
+            names.insert(name, member)
+        }
+    }
+}
+
+priv fn is_accessor_pair(a: PrivateKind, b: PrivateKind) -> bool {
+    (a == .Getter && b == .Setter) || (a == .Setter && b == .Getter)
+}

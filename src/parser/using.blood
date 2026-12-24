@@ -1,0 +1,65 @@
+namespace lava
+
+// https://tc39.es/proposal-explicit-resource-management/#sec-let-and-const-declarations
+priv fn parse_using(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    step(mut parser)?
+    if names_resource(parser) { return end_variables(mut parser, word.start, .Using)? }
+    let expression = parse_after_name(mut parser, word, .Sequence, .Nothing)?
+    end_expression(mut parser, word.start, expression)?
+}
+
+// After `using`: a name on the same line.
+@inline
+priv fn names_resource(parser: Parser) -> bool {
+    !parser.token.after_line_break && can_name(parser, parser.token.kind)
+}
+
+// `await using a = b` or an expression that starts with `await`.
+priv fn parse_await_statement(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let .Some(expression) = parse_unless_await_using(mut parser, .Nothing)? else {
+        return end_variables(mut parser, start, .AwaitUsing)?
+    }
+    end_expression(mut parser, start, expression)?
+}
+
+// The expression, or none at the first name of `await using`.
+priv fn parse_unless_await_using(mut parser: Parser, stop: Stop) -> Option<NodeId> fails { Error } {
+    let start = parser.token.start
+    step(mut parser)?
+    let word = parser.token
+    let argument = if word.kind == .Using {
+        step(mut parser)?
+        if !word.after_line_break && names_resource(parser) {
+            note_await(mut parser)
+            return .None
+        }
+        parse_after_name(mut parser, word, .Unary, stop)?
+    } else {
+        parse_expression<Fresh>(mut parser, .Unary)?
+    }
+    let first = end_await(mut parser, start, argument)?
+    .Some(parse_operators(mut parser, .Sequence, stop, start, first)?)
+}
+
+// In a `for`: `using of` starts a declaration only when a value follows, as in `for (using of = a; ;)`.
+priv fn starts_loop_resource(parser: Parser) -> bool fails { Error } {
+    if parser.token.kind != .Of { return names_resource(parser) }
+    !parser.token.after_line_break && byte_after(parser, parser.token.end)? == '='
+}
+
+// A script and a `case` have no scope of their own that ends.
+priv fn refuse_using(tree: Tree, statement: NodeId) fails { Error } {
+    let node = tree.node(statement)
+    if node.data is .Variables { kind: .Using | .AwaitUsing, .. } {
+        fail Error { at: node.start, kind: .UsingOutOfPlace }
+    }
+}
+
+// Also in a `case`: `using` needs a block.
+priv fn parse_script_item(mut parser: Parser) -> NodeId fails { Error } {
+    let statement = parse_statement(mut parser)?
+    refuse_using(parser.tree, statement)?
+    statement
+}

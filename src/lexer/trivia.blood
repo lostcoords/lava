@@ -1,0 +1,210 @@
+namespace lava
+
+/// A comment. The range includes the delimiters, and excludes the line break that ends a line comment.
+@repr(C)
+@derive(Copy)
+pub struct Comment {
+    pub start: u32,
+    pub end: u32,
+    /// The end offset of the previous token for a trailing comment, else the start offset of the next token.
+    pub attached_to: u32 = 0,
+    pub kind: Comment.Kind,
+    pub content: Comment.Content = .Prose,
+    /// True if the comment follows a token on the same line and no other token follows on that line. True for
+    /// `a /* b */`, false for `a /* b */ + c`.
+    pub is_trailing: bool = false,
+}
+
+/// `//`, `/* */`, `#!`, `<!--` and `-->`.
+@repr(u8)
+@derive(Copy, Eq, Show, std.Enum)
+pub enum Comment.Kind { Line, Block, Hashbang, HtmlOpen, HtmlClose }
+
+@derive(Copy)
+priv struct Trivia {
+    end: u64,
+    has_line_break: bool,
+}
+
+// `skip_trivia` from the end of a token, with the comments linked to the tokens around them.
+@inline(always)
+priv fn read_trivia(mut lexer: Lexer) -> Trivia fails { Error } {
+    let count = lexer.comments.len()
+    let trivia = skip_trivia(lexer.source, lexer.mode, lexer.at, mut lexer.comments)?
+    if lexer.comments.len() > count { link_comments(mut lexer, count, trivia.end) }
+    trivia
+}
+
+// Links the comments from `first` on, which stand between `lexer.at` and the token at `next`.
+@inline(never)
+priv fn link_comments(mut lexer: Lexer, first: u64, next: u64) {
+    let is_first_token = lexer.at == 0 || (first > 0 && lexer.comments[first - 1].kind == .Hashbang)
+    // Those before the first line break outside a comment are on the line of the token before.
+    let count = lexer.comments.len()
+    let split = first
+    let from = lexer.at
+    while !is_first_token && split < count {
+        if holds_line_break(lexer.source, from, lexer.comments[split].start.to_u64()) { break }
+        from = lexer.comments[split].end.to_u64()
+        split += 1
+    }
+    // Without a line break before the next token they belong to that one.
+    let is_last = next == lexer.source.len() || holds_line_break(lexer.source, from, next)
+    for i in first..count {
+        let is_trailing = i < split && is_last
+        lexer.comments[i].is_trailing = is_trailing
+        lexer.comments[i].attached_to = if is_trailing { lexer.at.to_u32() } else { next.to_u32() }
+    }
+}
+
+priv fn holds_line_break(source: [u8], from: u64, to: u64) -> bool {
+    for at in from..to {
+        if line_break_len(source, at) > 0 { return true }
+    }
+    false
+}
+
+@inline(always)
+priv fn skip_trivia(source: [u8], mode: Lexer.Mode, from: u64, mut comments: Vec<Comment>) -> Trivia fails { Error } {
+    let at = from
+    let has_line_break = false
+    while at < source.len() {
+        // The usual first: a line break with its indentation, a comment, and a word.
+        if source[at] == '\n' {
+            has_line_break = true
+            at = space_end(source, at + 1)
+            if at == source.len() { break }
+        }
+        if source[at] == '/' && byte_at(source, at + 1) == '*' {
+            let comment = skip_block_comment(source, at, mut comments)?
+            has_line_break = has_line_break || comment.has_line_break
+            at = comment.end
+            continue
+        }
+        let class = byte_class_at(source, at)
+        if class is .Word { break }
+        match class {
+            .Space => at = space_end(source, at + 1),
+            .LineBreak => {
+                at = space_end(source, at + 1)
+                has_line_break = true
+            },
+            .Slash => match byte_at(source, at + 1) {
+                '/' => at = skip_line_comment(source, at, .Line, mut comments),
+                _ => break,
+            },
+            // https://tc39.es/ecma262/#sec-html-like-comments
+            .HtmlComment if mode is .Script && has_text(source, at, "<!--") =>
+                at = skip_line_comment(source, at, .HtmlOpen, mut comments),
+            .HtmlComment if mode is .Script && (has_line_break || from == 0) && has_text(source, at, "-->") =>
+                at = skip_line_comment(source, at, .HtmlClose, mut comments),
+            .NonAscii => {
+                let line_break = line_break_len(source, at)
+                has_line_break = has_line_break || line_break > 0
+                let space = if line_break > 0 { line_break } else { space_len(source, at) }
+                if space == 0 { break }
+                at += space
+            },
+            _ => break,
+        }
+    }
+    Trivia { end: at, has_line_break }
+}
+
+priv fn space_len(source: [u8], at: u64) -> u64 {
+    let decoded = char_at(source, at)
+    if is_space(decoded.c) { decoded.len } else { 0 }
+}
+
+priv fn skip_line_comment(source: [u8], start: u64, kind: Comment.Kind, mut comments: Vec<Comment>) -> u64 {
+    let end = line_comment_end(source, start)
+    let content: Comment.Content = if kind == .Line { line_content(source[start + 2..end]) } else { .Prose }
+    comments.push(Comment { start: start.to_u32(), end: end.to_u32(), kind, content })
+    end
+}
+
+// https://tc39.es/ecma262/#prod-MultiLineComment
+priv fn skip_block_comment(source: [u8], start: u64, mut comments: Vec<Comment>) -> Trivia fails { Error } {
+    let from = start + 2
+    let at = from
+    let has_line_break = false
+    let is_license = false
+    while at + BLOCK <= source.len() {
+        let bytes = std.simd.u8x64.load(source, at)
+        let closes = ((bytes == '/') & (std.simd.u8x64.load(source, at - 1) == '*')).bitmask()
+        // The `/` of `/*/` closes nothing.
+        if at == from { closes &= ~1 }
+        // All bits up to the first close.
+        let inside = closes ^ closes.wrapping_sub(1)
+        is_license = is_license || has_license(source, at, (bytes == '@').bitmask() & inside)
+        if !has_line_break {
+            let breaks = ((bytes == '\n') | (bytes == '\r')).bitmask() & inside
+            has_line_break = breaks != 0 || has_separator(source, at, (bytes == 0xE2).bitmask() & inside)
+        }
+        if closes != 0 {
+            let close = at + closes.trailing_zeros()
+            return end_block_comment(source, start, close, has_line_break, is_license, mut comments)
+        }
+        at += BLOCK
+    }
+    while at < source.len() {
+        if source[at] == '/' && source[at - 1] == '*' && at > from {
+            return end_block_comment(source, start, at, has_line_break, is_license, mut comments)
+        }
+        has_line_break = has_line_break || line_break_len(source, at) > 0
+        is_license = is_license || (source[at] == '@' && names_license(source, at))
+        at += 1
+    }
+    fail error_at(.UnterminatedComment, start)
+}
+
+@inline(always)
+priv fn end_block_comment(
+    source: [u8],
+    start: u64,
+    close: u64,
+    has_line_break: bool,
+    is_license: bool,
+    mut comments: Vec<Comment>,
+) -> Trivia {
+    let content = block_content(source[start + 2..close - 1], is_license)
+    comments.push(Comment { start: start.to_u32(), end: (close + 1).to_u32(), kind: .Block, content })
+    Trivia { end: close + 1, has_line_break }
+}
+
+// Whether one of the `@` of `bits`, counted from `at`, starts the mark of a license.
+@inline(always)
+priv fn has_license(source: [u8], at: u64, bits: u64) -> bool {
+    let rest = bits
+    while rest != 0 {
+        if names_license(source, at + rest.trailing_zeros()) { return true }
+        rest &= rest - 1
+    }
+    false
+}
+
+// Whether one of the bytes of `bits`, counted from `at`, starts a line break of more than one byte.
+@inline(always)
+priv fn has_separator(source: [u8], at: u64, bits: u64) -> bool {
+    let rest = bits
+    while rest != 0 {
+        if line_break_len(source, at + rest.trailing_zeros()) > 0 { return true }
+        rest &= rest - 1
+    }
+    false
+}
+
+// https://tc39.es/ecma262/#prod-SingleLineComment
+priv fn line_comment_end(source: [u8], from: u64) -> u64 {
+    let at: u64 = from
+    loop {
+        at = std.bytes.find_byte3(source, at, source.len(), '\n', '\r', 0xE2)
+        if at == source.len() || line_break_len(source, at) > 0 { return at }
+        at += 1
+    }
+}
+
+@inline
+priv fn has_text(source: [u8], at: u64, text: [u8]) -> bool requires at <= source.len() {
+    std.bytes.starts_with(source[at..], text)
+}

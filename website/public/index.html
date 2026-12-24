@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lava: a really fast JavaScript parser</title>
+<meta name="description" content="A really fast JavaScript parser. For TypeScript and JSX too. Written in Blood.">
+<meta name="theme-color" content="#110e0d">
+<link rel="canonical" href="https://lava.lostcoords.com/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://lava.lostcoords.com/">
+<meta property="og:title" content="lava: a really fast JavaScript parser">
+<meta property="og:description" content="For TypeScript and JSX too. Written in Blood.">
+<meta property="og:image" content="https://lava.lostcoords.com/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="lava, a really fast JavaScript parser">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/icon.png" sizes="96x96">
+<link rel="apple-touch-icon" href="/touch.png">
+<link rel="preload" href="/fonts/martian.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/site.css">
+<script type="module" src="/lava.js"></script>
+<script type="module" src="/race.js"></script>
+</head>
+<body>
+<nav class="in"><a class="logo" href="/"><svg viewBox="0 0 48 48" fill="#ff4b2e" aria-hidden="true"><path d="M0 48V30c5 0 7-3 9-9s4-9 8-9 6 4 7 10 3 8 6 8 4-3 5-6 3-5 6-5 5 3 7 6v23z"/><circle cx="29" cy="7" r="5"/></svg>lava</a><div><a href="/playground/">Playground</a><a href="https://github.com/lostcoords/lava">GitHub</a></div></nav>
+<header class="hero in"><h1>A really fast JavaScript parser.</h1><p>For TypeScript and JSX too. Written in Blood.</p></header>
+<canvas id="lava" style="color: var(--lava)" role="img" aria-label="Lava that rises and falls with the code of react.js as it is parsed"></canvas>
+<div class="read in"><b id="place" aria-hidden="true">react.js</b><div id="line" aria-hidden="true"><span id="all"></span><span id="was"></span></div><button id="pause" aria-label="Pause or play the animation">pause</button></div>
+<main class="in">
+<section>
+<div class="row"><h2>Faster than oxc.</h2><button id="again">race again</button></div>
+<div class="row"><div id="tabs"></div><p class="key"><i class="me"></i><span>lava</span><i></i><span>oxc</span></p></div>
+<p id="about"></p>
+<div id="rows"></div>
+<p class="note">Against oxc 0.162.0, on a Mac with an Apple M2. <a href="https://github.com/lostcoords/lava/blob/main/benchmarks/README.md">Details</a>, or <a href="https://github.com/lostcoords/lava/blob/main/benchmarks/README.md#run-it-yourself">run it yourself</a>.</p>
+</section>
+<section>
+<h2>Tested against test262, TypeScript and Node.</h2>
+<div class="nums">
+<div><b>103,752</b><i>100%</i><p>test262 cases passed</p></div>
+<div><b>100,000</b><p>random regexes matched with Node</p></div>
+<div><b>271,954</b><p>references matched with TypeScript</p></div>
+<div><b>12,388</b><p>syntax trees matched with TypeScript</p></div>
+</div>
+</section>
+</main>
+<footer class="in"><span>Made by <a href="https://lostcoords.com">LOSTCOORDS</a></span><a href="https://github.com/lostcoords/lava">GitHub</a></footer>
+</body>
+</html>

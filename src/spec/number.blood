@@ -1,0 +1,86 @@
+namespace lava
+
+/// The value of a `Number` node: an `f64` split into two halves, which keeps `Node` at 24 bytes.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct NumberValue {
+    priv low: u32,
+    priv high: u32,
+}
+
+@inline
+pub fn NumberValue.to_f64(value: NumberValue) -> f64 {
+    std.f64.from_bits(value.low.to_u64() | (value.high.to_u64() << 32))
+}
+
+// https://tc39.es/ecma262/#sec-numericvalue
+@inline(always)
+priv fn number_value(text: [u8]) -> NumberValue {
+    let value = if text.len() == 1 { (text[0] - '0').to_f64() } else { long_number(text) }
+    let bits = value.to_bits()
+    NumberValue { low: (bits & 0xFFFFFFFF).to_u32(), high: (bits >> 32).to_u32() }
+}
+
+@inline(never)
+priv fn long_number(text: [u8]) -> f64 {
+    // Up to 15 digits a whole number is exact.
+    if text[0] != '0' && text.len() <= 15 {
+        let whole: u64 = 0
+        let is_whole = for c in text {
+            if !std.text.is_ascii_digit(c) { break false }
+            whole = whole * 10 + (c - '0').to_u64()
+        } else {
+            true
+        }
+        if is_whole { return whole.to_f64() }
+    }
+    let shift = bits_of_digit(text)
+    if shift > 0 { return number_of_bits(text, shift) }
+    if std.bytes.find_byte(text, 0, text.len(), '_') == text.len() { return decimal_number(text) }
+    let digits = [c for c in text if c != '_']
+    decimal_number(digits)
+}
+
+// The lexer has accepted it, so it is never malformed.
+@inline
+priv fn decimal_number(text: [u8]) -> f64 {
+    std.num.parse_f64_bytes(text) catch { std.Malformed { .. } => 0.0 }
+}
+
+// How many bits a digit has in the bases 16, 8 and 2, and 0 for a decimal number.
+priv fn bits_of_digit(text: [u8]) -> u64 {
+    if text[0] != '0' || text.len() == 1 { return 0 }
+    match text[1] {
+        'x' | 'X' => 4,
+        'o' | 'O' => 3,
+        'b' | 'B' => 1,
+        // https://tc39.es/ecma262/#prod-LegacyOctalIntegerLiteral: `017` is one and `018` is not.
+        _ => {
+            for c in text {
+                if c < '0' || c > '7' { return 0 }
+            }
+            3
+        },
+    }
+}
+
+// The first 60 bits or more, then only whether another one is set: that rounds once, as it must.
+priv fn number_of_bits(text: [u8], shift: u64) -> f64 {
+    let whole: u64 = 0
+    let extra: u64 = 0
+    // Not the `b` of `0b`, a digit too. `017` has no letter.
+    let from: u64 = if text[1] > '9' { 2 } else { 1 }
+    for c in text[from..] {
+        let digit = std.num.digit_value(c)
+        if digit == 255 { continue }
+        if whole >> 60 == 0 {
+            whole = (whole << shift) | digit.to_u64()
+        } else {
+            extra += shift
+            if digit != 0 { whole |= 1 }
+        }
+    }
+    let value = whole.to_f64()
+    for _ in 0..std.num.min(extra, 1100) { value *= 2.0 }
+    value
+}

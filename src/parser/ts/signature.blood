@@ -1,0 +1,328 @@
+namespace lava
+
+// `<`, `(`, `new` or `abstract new` where a type may start.
+@inline
+priv fn starts_function_type(mut parser: Parser) -> bool fails { Error } {
+    match parser.token.kind {
+        .LeftParen => is_function_type(mut parser)?,
+        .Less | .New => true,
+        .Abstract => byte_after(parser, parser.token.end)? == 'n' && comes_next(mut parser, .New)?,
+        _ => false,
+    }
+}
+
+priv fn comes_next(mut parser: Parser, kind: Token.Kind) -> bool fails { Error } {
+    let before = checkpoint(parser)
+    step(mut parser)?
+    let is_next = parser.token.kind == kind
+    rewind(mut parser, before)
+    is_next
+}
+
+// At a `(`: parameters, or a type in parentheses.
+priv fn is_function_type(mut parser: Parser) -> bool fails { Error } {
+    let before = checkpoint(parser)
+    let is_function = starts_parameters(mut parser)?
+    rewind(mut parser, before)
+    is_function
+}
+
+priv fn starts_parameters(mut parser: Parser) -> bool fails { Error } {
+    step(mut parser)?
+    let word = parser.token
+    match word.kind {
+        .RightParen | .Ellipsis => return true,
+        .LeftBrace | .LeftBracket => skip_brackets(mut parser)?,
+        k if is_name(k) => {
+            step(mut parser)?
+            // `readonly a` starts a type too.
+            while is_type_modifier(word.kind) && is_name(parser.token.kind) {
+                word = parser.token
+                step(mut parser)?
+            }
+        },
+        _ => return false,
+    }
+    match parser.token.kind {
+        .Colon | .Comma | .Question | .Assign => true,
+        .RightParen => {
+            step(mut parser)?
+            parser.token.kind == .Arrow
+        },
+        _ => false,
+    }
+}
+
+// Goes past the token that closes the one here.
+priv fn skip_brackets(mut parser: Parser) fails { Error } {
+    let is_template = parser.token.kind == .TemplateHead
+    descend(mut parser)?
+    step(mut parser)?
+    loop {
+        match parser.token.kind {
+            .LeftBrace | .LeftBracket | .LeftParen | .TemplateHead => skip_brackets(mut parser)?,
+            .RightBrace if is_template => {
+                parser.token = parser.lexer.rescan_template(parser.token)?
+                if parser.token.kind == .TemplateTail { break }
+                step(mut parser)?
+            },
+            .RightBrace | .RightBracket | .RightParen => break,
+            .End => fail unexpected(parser),
+            _ => step(mut parser)?,
+        }
+    }
+    ascend(mut parser)
+    step(mut parser)?
+}
+
+priv fn parse_function_type(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let is_abstract = eat(mut parser, .Abstract)?
+    let is_constructor = eat(mut parser, .New)?
+    let signature = parse_signature(mut parser, .Normal, .Arrow)?
+    if parser.tree.node(signature).data is .Signature { returns: .None, .. } { fail expected(parser, .Arrow) }
+    finish(mut parser, start, .FunctionType { signature, is_constructor, is_abstract })
+}
+
+// At the `:` or `=>` before the type.
+priv fn parse_return_type(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    advance(mut parser)?
+    let refuses = parser.refuses_conditional
+    parser.refuses_conditional = false
+    let type = parse_predicate_or_type(mut parser)?
+    parser.refuses_conditional = refuses
+    finish(mut parser, start, .ReturnType { type })
+}
+
+// `a is T`, `this is T`, `asserts a` or a type.
+priv fn parse_predicate_or_type(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    if !(is_identifier(word.kind) || word.kind == .This) { return parse_type(mut parser)? }
+    // Most types end right after their word.
+    let end = byte_at(parser.source, word.end.to_u64())
+    if end is ';' | ',' | '<' | '[' | ')' { return parse_type(mut parser)? }
+    let next = byte_after(parser, word.end)?
+    let may_assert = word.kind == .Asserts && starts_word(next)
+    if next != 'i' && !may_assert { return parse_type(mut parser)? }
+    let before = checkpoint(parser)
+    step(mut parser)?
+    let is_same_line = !parser.token.after_line_break
+    if parser.token.kind == .Is && is_same_line {
+        let parameter = push_node(mut parser.tree, word.start, word.end, value_name(word))
+        return end_predicate(mut parser, word.start, parameter, false)?
+    }
+    if may_assert && is_same_line && (is_identifier(parser.token.kind) || parser.token.kind == .This) {
+        let parameter = leaf(mut parser, value_name(parser.token))?
+        return end_predicate(mut parser, word.start, parameter, true)?
+    }
+    rewind(mut parser, before)
+    parse_type(mut parser)?
+}
+
+priv fn value_name(word: Token) -> Node.Data {
+    if word.kind == .This { .This } else { name_data(word, .Reference) }
+}
+
+priv fn end_predicate(mut parser: Parser, start: u32, parameter: NodeId, is_asserts: bool) -> NodeId fails { Error } {
+    let type: Option<NodeId> = .None
+    if eat(mut parser, .Is)? { type = .Some(parse_type(mut parser)?) }
+    finish(mut parser, start, .TypePredicate { parameter, type, is_asserts })
+}
+
+priv fn parse_type_parameters(mut parser: Parser) -> Option<NodeId> fails { Error } {
+    if parser.token.kind != .Less { return .None }
+    let start = parser.token.start
+    let from = parser.pending.len()
+    step(mut parser)?
+    while parser.token.kind != .Greater {
+        let parameter = parse_type_parameter(mut parser)?
+        parser.pending.push(parameter)
+        if parser.token.kind != .Greater { expect(mut parser, .Comma)? }
+    }
+    step(mut parser)?
+    let parameters = close_list(mut parser.tree, mut parser.pending, from)
+    .Some(finish(mut parser, start, .TypeParameters { parameters }))
+}
+
+priv fn parse_type_parameter(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    let modifiers = TypeModifiers {}
+    let word = parser.token
+    // `out` is the name itself in `<out>` and `<out extends A>`.
+    while word.kind is .In | .Out | .Const {
+        step(mut parser)?
+        let is_word = is_name(parser.token.kind) && parser.token.kind != .Extends
+        if !is_word { return end_type_parameter(mut parser, start, word, modifiers)? }
+        let is_repeated = match word.kind {
+            .In => modifiers.is_in || modifiers.is_out,
+            .Out => modifiers.is_out,
+            _ => modifiers.is_const,
+        }
+        if is_repeated { fail Error { at: word.start, kind: .ModifierOutOfPlace } }
+        match word.kind {
+            .In => modifiers.is_in = true,
+            .Out => modifiers.is_out = true,
+            _ => modifiers.is_const = true,
+        }
+        word = parser.token
+    }
+    step(mut parser)?
+    end_type_parameter(mut parser, start, word, modifiers)?
+}
+
+priv fn end_type_parameter(
+    mut parser: Parser,
+    start: u32,
+    word: Token,
+    modifiers: TypeModifiers,
+) -> NodeId fails { Error } {
+    let name = add_type_binding(mut parser, word)?
+    let constraint: Option<NodeId> = .None
+    if parser.token.kind == .Extends {
+        step(mut parser)?
+        refuse_reserved_type(parser)?
+        constraint = .Some(parse_type(mut parser)?)
+    }
+    let default: Option<NodeId> = .None
+    if parser.token.kind == .Assign {
+        step(mut parser)?
+        default = .Some(parse_type(mut parser)?)
+    }
+    let item = finish(mut parser, word.start, .TypeParameter { name, constraint, default })
+    if modifiers == NO_MODIFIERS { return item }
+    finish(mut parser, start, .Modified { item, modifiers })
+}
+
+// The name that a type is declared with.
+priv fn parse_type_binding(mut parser: Parser) -> NodeId fails { Error } {
+    let word = parser.token
+    if !is_name(word.kind) { fail unexpected(parser) }
+    step(mut parser)?
+    add_type_binding(mut parser, word)?
+}
+
+priv fn add_type_binding(mut parser: Parser, word: Token) -> NodeId fails { Error } {
+    check_name(mut parser, word, .Binding)?
+    push_node(mut parser.tree, word.start, word.end, .Binding { has_escape: word.needs_decoding })
+}
+
+// `?`, `!` and `: T` after a name, which `target` is.
+@inline(never)
+priv fn parse_annotation(mut parser: Parser, start: u32, target: NodeId) -> NodeId fails { Error } {
+    let mark: Mark = match parser.token.kind {
+        .Question => .Optional,
+        .Bang if !parser.token.after_line_break => .Definite,
+        .Colon => .None,
+        _ => return target,
+    }
+    if mark != .None { step(mut parser)? }
+    end_annotation(mut parser, start, target, mark)?
+}
+
+priv fn end_annotation(mut parser: Parser, start: u32, target: NodeId, mark: Mark) -> NodeId fails { Error } {
+    let annotation: Option<NodeId> = .None
+    if parser.token.kind == .Colon {
+        advance(mut parser)?
+        annotation = .Some(parse_type(mut parser)?)
+    }
+    finish(mut parser, start, .Typed { target, annotation, mark })
+}
+
+// A parameter of a function with its decorators, modifiers and type.
+priv fn parse_parameter(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    if parser.token.kind == .At {
+        let decorators = parse_decorators(mut parser)?
+        let item = parse_parameter(mut parser)?
+        if parser.tree.node(item).data is .ThisParameter { .. } | .Decorated { .. } {
+            fail Error { at: start, kind: .DecoratorOutOfPlace }
+        }
+        return finish(mut parser, start, .Decorated { decorators, item })
+    }
+    let first = parser.token
+    if !is_type_modifier(first.kind) { return parse_plain_parameter(mut parser)? }
+    step(mut parser)?
+    let starts_name = is_name(parser.token.kind) || parser.token.kind is .LeftBrace | .LeftBracket | .Ellipsis
+    if !starts_name || parser.token.after_line_break {
+        let target = add_name(mut parser, first, .Binding)?
+        return end_parameter(mut parser, start, target)?
+    }
+    let modifiers = TypeModifiers {}
+    let word = first
+    loop {
+        add_modifier(mut modifiers, word)?
+        word = parser.token
+        let next = byte_after(parser, word.end)?
+        let is_last = !is_type_modifier(word.kind) || !(starts_word(next) || next is '{' | '[' | '.')
+        if is_last { break }
+        step(mut parser)?
+    }
+    if modifiers.is_declare || modifiers.is_abstract {
+        fail Error { at: first.start, kind: .ModifierOutOfPlace }
+    }
+    // https://www.typescriptlang.org/docs/handbook/2/classes.html#parameter-properties: they need a name.
+    if !is_name(parser.token.kind) || parser.token.kind == .This { fail unexpected(parser) }
+    let item = parse_plain_parameter(mut parser)?
+    finish(mut parser, start, .Modified { item, modifiers })
+}
+
+priv fn parse_plain_parameter(mut parser: Parser) -> NodeId fails { Error } {
+    let start = parser.token.start
+    match parser.token.kind {
+        .Ellipsis => {
+            step(mut parser)?
+            let first = parser.token.start
+            let target = parse_binding(mut parser)?
+            if parser.token.kind == .Question { fail Error { at: parser.token.start, kind: .RestWithMark } }
+            if parser.token.kind == .Colon { target = parse_annotation(mut parser, first, target)? }
+            finish(mut parser, start, .Rest { target })
+        },
+        .This => {
+            step(mut parser)?
+            end_this_parameter(mut parser, start)?
+        },
+        _ => {
+            let word = parser.token
+            if word.kind == .Identifier && !word.needs_decoding && advance_colon(mut parser)? {
+                let target = push_node(mut parser.tree, start, word.end, .Binding { has_escape: false })
+                let annotation: Option<NodeId> = .Some(parse_type(mut parser)?)
+                let typed = finish(mut parser, start, .Typed { target, annotation, mark: .None })
+                return parse_default(mut parser, start, typed)?
+            }
+            let target = parse_binding(mut parser)?
+            end_parameter(mut parser, start, target)?
+        },
+    }
+}
+
+priv fn end_this_parameter(mut parser: Parser, start: u32) -> NodeId fails { Error } {
+    let annotation: Option<NodeId> = .None
+    if eat(mut parser, .Colon)? { annotation = .Some(parse_type(mut parser)?) }
+    finish(mut parser, start, .ThisParameter { annotation })
+}
+
+@inline
+priv fn end_parameter(mut parser: Parser, start: u32, target: NodeId) -> NodeId fails { Error } {
+    if parser.token.kind == .Bang { fail unexpected(parser) }
+    let has_mark = parser.token.kind == .Question
+    let typed = parse_annotation(mut parser, start, target)?
+    if parser.token.kind != .Assign { return typed }
+    if has_mark { fail Error { at: start, kind: .OptionalWithValue } }
+    parse_default(mut parser, start, typed)?
+}
+
+// https://github.com/microsoft/TypeScript/blob/v6.0.3/src/compiler/checker.ts, checkGrammarParameterList
+priv fn check_parameters(tree: Tree, parameters: ListId) fails { Error } {
+    let has_optional = false
+    for id in tree.list(parameters) {
+        let item = bare_item(tree, id)
+        match tree.node(item).data {
+            .Typed { mark: .Optional, .. } => has_optional = true,
+            .Typed { .. } | .Binding { .. } | .ArrayPattern { .. } | .ObjectPattern { .. } => if has_optional {
+                fail Error { at: tree.node(item).start, kind: .RequiredAfterOptional }
+            },
+            _ => (),
+        }
+    }
+}

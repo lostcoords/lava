@@ -1,0 +1,4 @@
+Package {
+    name: "lava-benchmarks"
+    deps: [Dep { name: "lava" }]
+}

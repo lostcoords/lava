@@ -1,0 +1,115 @@
+namespace lava.scopes
+
+// One line per reference: where it starts, then where each declaration of its symbol starts.
+priv fn reference_lines(source: [u8], options: lava.Options) -> str fails { lava.Error } {
+    let tree = lava.parse(source, options)?
+    let found = lava.analyze(tree)?
+    let declared: Vec<str> = Vec.filled(found.symbols().len(), "")
+    for i in 0..tree.nodes().len() {
+        let id: lava.NodeId = std.arena.Ordinal.of(i)
+        if found.symbol_of(tree, id) is .Some(symbol) {
+            declared[symbol.index()].push(" ${tree.node(id).start}")
+        }
+    }
+    let lines: Vec<str> = ["${count_lost(tree, found)} lost"]
+    for reference in found.references() {
+        let start = tree.node(reference.node).start
+        let line = "$start"
+        if reference.symbol is .Some(id) {
+            let symbol = found.symbol(id)
+            // The name of a class is one node with two symbols, and the node leads to the one around the class.
+            if symbol.kind == .ClassName && symbol.declaration is .Some(name) {
+                line.push(" ${tree.node(name).start}")
+            } else if declared[id.index()] == "" && symbol.declaration is .Some(name) {
+                // A `var` that only comes from the function of a block.
+                line.push(" ${tree.node(name).start}")
+            } else {
+                line.push(declared[id.index()])
+            }
+        }
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+// How many scopes, symbols and references their own node does not lead back to.
+priv fn count_lost(tree: lava.Tree, found: lava.Semantics) -> u64 {
+    let lost: u64 = 0
+    for i in 0..found.scopes().len() {
+        let id: lava.ScopeId = std.arena.Ordinal.of(i)
+        let scope = found.scope(id)
+        // The branch of an `if` has two scopes, and leads to that of the function.
+        let is_branch = scope.kind == .Block && tree.node(scope.node).data is .FunctionDeclaration { .. }
+        if !is_branch && found.scope_of(tree, scope.node) != .Some(id) { lost += 1 }
+        for symbol in found.symbols_of(id) {
+            if symbol.scope != id { lost += 1 }
+        }
+    }
+    for i in 0..tree.nodes().len() {
+        let node: lava.NodeId = std.arena.Ordinal.of(i)
+        let data = tree.node(node).data
+        if data is .Binding { .. } && found.symbol_of(tree, node) is .None { lost += 1 }
+        if data is .Reference { .. } {
+            let .Some(id) = found.reference_of(tree, node) else {
+                lost += 1
+                continue
+            }
+            if found.reference(id).node != node { lost += 1 }
+        }
+    }
+    lost + count_unchained(found) + count_undeclared(tree, found)
+}
+
+// How many declarations are neither that of their symbol nor once in the list of the others.
+priv fn count_undeclared(tree: lava.Tree, found: lava.Semantics) -> u64 {
+    let wrong: u64 = 0
+    let others: u64 = 0
+    let is_listed: Vec<bool> = Vec.filled(tree.nodes().len(), false)
+    for one in found.redeclarations() {
+        if is_listed[one.node.index()] || found.symbol_of(tree, one.node) != .Some(one.symbol) { wrong += 1 }
+        is_listed[one.node.index()] = true
+    }
+    for i in 0..tree.nodes().len() {
+        let node: lava.NodeId = std.arena.Ordinal.of(i)
+        let .Some(id) = found.symbol_of(tree, node) else { continue }
+        if found.symbol(id).declaration == .Some(node) { continue }
+        if !is_listed[i] { wrong += 1 }
+        others += 1
+    }
+    if others != found.redeclarations().len() { wrong += 1 }
+    wrong
+}
+
+// How many references are not once in the chain of their symbol, or not in the order of the source.
+priv fn count_unchained(found: lava.Semantics) -> u64 {
+    let wrong: u64 = 0
+    let chained: u64 = 0
+    for i in 0..found.symbols().len() {
+        let id: lava.SymbolId = std.arena.Ordinal.of(i)
+        let last = found.references().len()
+        for one in found.references_of(id) {
+            if found.reference(one).symbol != .Some(id) || one.index() >= last { wrong += 1 }
+            last = one.index()
+            chained += 1
+        }
+    }
+    let known = [one for one in found.references() if one.symbol is .Some(_)].len()
+    if chained != known { wrong += 1 }
+    wrong
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for path in std.os.args() {
+        let goal: lava.Goal = if path.ends_with(".mjs") { .Module } else { .Script }
+        let source = std.sys.Fs.read(path)?
+        let options = lava.Options { goal, has_jsx: path.ends_with("x") }
+        let lines = reference_lines(source, options) catch {
+            error => {
+                std.sys.Stdio.write_out("WRONG $path: ${error.message(source)} at ${error.at}\n")?
+                return 1
+            }
+        }
+        std.sys.write_text("target/scopes/${path.replace("/", "_")}.txt", lines)?
+    }
+    0
+}

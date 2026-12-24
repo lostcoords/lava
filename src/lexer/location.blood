@@ -1,0 +1,36 @@
+namespace lava
+
+/// A line and column, both counted from 1. A column is one Unicode scalar value, not a byte or a UTF-16 unit. As in
+/// ECMA-262, lines end at `\n`, `\r`, `\r\n`, U+2028 and U+2029.
+@derive(Copy, Eq, Show)
+pub struct Location {
+    pub line: u32,
+    pub column: u32,
+}
+
+/// The location of the byte `offset` in `source`. An offset past the end gives the location of the end. Scans `source`
+/// from the start.
+pub fn Location.at(source: [u8], offset: u32) -> Location {
+    let at = std.num.min(offset.to_u64(), source.len())
+    let line: u32 = 1
+    let column: u32 = 1
+    let i: u64 = 0
+    while i < at {
+        let line_break = line_break_len(source, i)
+        if line_break > 0 {
+            line += 1
+            column = 1
+            i += line_break
+        } else {
+            // A UTF-8 continuation byte is no column of its own.
+            if source[i] & 0xC0 != 0x80 { column += 1 }
+            i += 1
+        }
+    }
+    Location { line, column }
+}
+
+/// The location of `error.at`. `source` must be the text that was parsed.
+pub fn Error.location(error: Error, source: [u8]) -> Location {
+    Location.at(source, error.at)
+}
