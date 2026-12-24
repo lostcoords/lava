@@ -54,7 +54,7 @@ libraries before measuring, and left none out.
 benchmarks/oxc.sh
 ```
 
-You need macOS, Blood 0.0.21, Node and Rust. The script downloads the files, builds both parsers and prints these tables.
+You need macOS, Blood 0.0.22, Node and Rust. The script downloads the files, builds both parsers and prints these tables.
 
 `placements.sh 9 a=DIR b=DIR` compares versions of lava, each a copy of `src/`. The order of functions in a binary changes its speed by up to
 12%, so the script tries several orders. Run `tools/fetch.sh` first.

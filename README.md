@@ -69,7 +69,7 @@ The tree is a plain array of structs. More in [capi](capi/README.md).
 
 ## Development
 
-You need Blood 0.0.21 and Node 26.10.0.
+You need Blood 0.0.22 and Node 26.10.0.
 
 ```sh
 blood pkg fetch          # download the test library

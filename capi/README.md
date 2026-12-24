@@ -39,7 +39,7 @@ program at 0
 
 ## Build
 
-You need Blood 0.0.21. Save the program as `hello.c` in the root of this repository:
+You need Blood 0.0.22. Save the program as `hello.c` in the root of this repository:
 
 ```sh
 mkdir -p target
